@@ -94,6 +94,13 @@ def test_visitors_are_not_shown_how_it_works_inside(web):
         assert web.get(path).status_code == 404
 
 
+def test_visitors_are_told_who_gets_the_text(web):
+    page = web.get("/").text
+    assert (
+        "Google's AI reads the text" in page and "A private copy is kept to check quality." in page
+    )
+
+
 INSIDE = re.compile(
     r"\b(agent|LLM|runs?|tokens?|steps?|cost|loop|retry this call)\b", re.IGNORECASE
 )
