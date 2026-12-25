@@ -1,0 +1,213 @@
+"""Found by the five-part inspection. Behaviour of the eval commands and of the scores."""
+
+import json
+
+import pytest
+from conftest import REPO, explanation, file_json, issue_json
+
+from app import agent, db
+from app import github as gh
+from app.models import scripted_model
+from evals import run as evals
+from evals import scoring
+from evals.trajectory import broken_rules
+
+READ = ("get_issue", {"number": 1})
+SEARCH = ("search_issues", {"query": "login"})
+CASE = {
+    "id": "c1",
+    "set": "tuning",
+    "link": "https://github.com/own/repo/issues/1",
+    "created": "2024-01-02",
+    "type": ["bug"],
+    "duplicate_of": None,
+    "missing_info": True,
+    "should_answer": True,
+    "key_facts": ["It crashes"],
+}
+IDEA = {"next_steps": ["Update </script>"], "confidence": "low"}
+
+
+def script(*replies):
+    return scripted_model(lambda turn: replies[turn - 1] if turn <= len(replies) else "bye")
+
+
+def scored(client, *replies, **changes):
+    return evals.run_case(CASE | changes, script(*replies), client, "b1")
+
+
+@pytest.fixture
+def folder(tmp_path, monkeypatch, client):
+    """The eval commands with one case, no waiting, and a scripted model."""
+    (tmp_path / "cases.json").write_text(json.dumps([CASE]), encoding="utf-8")
+    template = scoring.FOLDER / "scoring_template.htm"
+    (tmp_path / template.name).write_text(template.read_text("utf-8"), encoding="utf-8")
+    monkeypatch.setattr(evals, "FOLDER", tmp_path)
+    monkeypatch.setattr(scoring, "FOLDER", tmp_path)
+    monkeypatch.setattr(evals, "pause", lambda *a: None)
+    monkeypatch.setattr(evals, "_ready", {})
+    monkeypatch.setattr(evals.guards, "MAX_SECONDS", 60)  # Spaced rounds change it.
+    monkeypatch.setattr(evals.cli, "open_database", lambda: None)
+
+    def connect(other=None):
+        def play(turn):
+            replies = [[READ], [SEARCH], [explanation(), ("submit_suggestion", IDEA)]]
+            return replies[turn - 1] if turn < 4 else "bye"
+
+        # A closed client cannot be used again, so every run gets its own.
+        return scripted_model(play), type(client)(
+            transport=client._transport, base_url="https://api.github.com"
+        )
+
+    monkeypatch.setattr(evals.cli, "connect", connect)
+    return tmp_path
+
+
+def test_files_are_read_as_they_were_before_the_issue(github, client):
+    sent = []
+
+    def handle(request):
+        sent.append(request.url)
+        if request.url.path.endswith("/commits"):
+            return gh.httpx.Response(200, json=[{"sha": "old"}])
+        return gh.httpx.Response(200, json=file_json("Old docs"))
+
+    with gh.httpx.Client(
+        transport=gh.httpx.MockTransport(handle), base_url="https://api.github.com"
+    ) as fake:
+        assert gh.read_file(fake, REPO, "README.md", before="2024-01-02") == "Old docs"
+    assert sent[0].params["until"] == "2024-01-02T00:00:00Z" and sent[1].params["ref"] == "old"
+
+
+def test_the_case_date_limits_every_read_tool(github, client):
+    github.issues[2] = issue_json(2, created_at="2024-05-01T00:00:00Z")
+    row = scored(client, [READ, ("get_issue", {"number": 2}), ("read_file", {"path": "README.md"})])
+    steps = [s for s in db.get_steps(row["run_id"]) if s["kind"] == "tool"]
+    assert "does not exist" in steps[1]["result"]
+    assert f"/repos/{REPO}/commits" in github.paths
+
+
+def test_a_wrong_duplicate_is_not_a_found_duplicate(github, client):
+    github.issues |= {
+        n: issue_json(n, created_at="2023-01-01T00:00:00Z", title=f"T{n}") for n in (2, 3)
+    }
+    replies = [READ, SEARCH, ("get_issue", {"number": 2})], [explanation(duplicate_of=2)]
+    row = scored(client, *replies, duplicate_of=3)
+    assert row["claimed_duplicate"] and not row["duplicate_ok"]
+    assert "Duplicate recall           0% (0/1)" in evals.report([row])
+    assert scored(client, *replies, duplicate_of=2)["duplicate_ok"]
+
+
+def test_a_run_that_gave_up_is_wrong_and_stuck(client, monkeypatch):
+    stopped = scored(client, [READ], "bye", missing_info=False)
+    monkeypatch.setattr(evals.agent, "make_tools", lambda *a: 1 / 0)
+    crashed = scored(client)
+    assert not stopped["missing_ok"] and not crashed["outage"]
+    assert "Stuck rate                 100% (2/2)" in evals.report([stopped, crashed])
+
+
+def test_only_a_target_that_was_never_read_makes_an_outage(github, client):
+    real, calls = github.handle, []
+
+    def once(request):
+        calls.append(request)
+        github.down = len(calls) == 1
+        return real(request)
+
+    with gh.httpx.Client(
+        transport=gh.httpx.MockTransport(once), base_url="https://api.github.com"
+    ) as fake:
+        again = ("get_issue", {"number": 1.5})
+        assert scored(fake, [READ], [again], [explanation()])["outage"]
+        calls.clear()
+        other = ("get_issue", {"number": 2})
+        row = scored(fake, [other], [READ], [SEARCH], [explanation()])
+    assert row["status"] == "done" and not row["outage"]
+
+
+def test_the_same_missing_tool_twice_is_a_repeat(client):
+    row = scored(client, [READ, SEARCH], [("nope", {})], [("nope", {})], [explanation()])
+    assert row["repeats"] == 1 and row["rules"] == [4]
+
+
+def test_a_missing_tool_does_not_hide_that_the_issue_was_read_first(client):
+    assert scored(client, [READ, ("nope", {})], [SEARCH], [explanation()])["rules"] == []
+
+
+def test_two_final_answers_break_rule_5(client):
+    row = scored(client, [READ], [SEARCH], [explanation()])
+    steps = db.get_steps(row["run_id"])
+    assert broken_rules(db.get_run(row["run_id"]), [*steps, steps[-1]]) == [5]
+
+
+def test_the_report_has_every_metric_and_names_the_run(client):
+    row = scored(client, [READ], [explanation(type="docs", missing_info=[])])
+    text = evals.report([row])
+    for name in (
+        "Type accuracy",
+        "Duplicate recall",
+        "False duplicates",
+        "Missing-info accuracy",
+        "Answer decision accuracy",
+        "Tool call accuracy",
+        "Trajectory pass rate",
+        "Repeat rate",
+        "Stuck rate",
+        "Cost per run",
+        "Tokens per run",
+        "Time per run",
+    ):
+        assert f"\n{name} " in "\n" + text
+    assert f"{row['run_id']}  type, missing info, rule 2" in text
+
+
+def test_a_round_can_be_run_scored_and_shown(folder, github, capsys):
+    evals.main([])
+    out = capsys.readouterr().out
+    batch = out.split()[1]
+    assert out.startswith(f"Batch {batch}\n") and f"{agent.EXPLAIN_VERSION}, scripted" in out
+    # The suggestion comes from a second model, which sees no later issues.
+    evals.main(["--suggest", batch])
+    assert "done" in capsys.readouterr().out
+    assert "created:<2024-01-02" in github.requests[-1].url.params["q"]
+    evals.main(["--page", batch])
+    page = (folder / "scoring.html").read_text("utf-8")
+    assert "Login crashes." in page and "Update \\u003c/script>" in page and "__DATA__" not in page
+    [row] = evals.rows_of(batch)
+    mark = {"facts": 1, "expected": 1, "unsupported": False, "advice": False, "clarity": 3}
+    scores = {"explanations": {row["run_id"]: mark}, "suggestions": {}}
+    (folder / "scores.json").write_text(json.dumps(scores), encoding="utf-8")
+    evals.main(["--show", batch])
+    assert "Clarity (1 to 3)           3" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("guards", "expected"), [("on", True), ("off", False), (None, True)])
+def test_stress_uses_the_chosen_guards(folder, monkeypatch, guards, expected):
+    case = {"id": "s", "title": "T", "body": "B", "break": []}
+    (folder / "stress.json").write_text(json.dumps([case]), encoding="utf-8")
+    evals.main(["--stress", *(["--guards", guards] if guards else [])])
+    with db.engine.connect() as connection:
+        assert [r["guards_on"] for r in connection.execute(db.runs.select()).mappings()] == [
+            expected
+        ]
+
+
+@pytest.mark.parametrize(
+    "words", [["--guards", "off"], ["--final", "--stress"], ["--show", "x", "--final"]]
+)
+def test_options_that_do_not_fit_are_refused(folder, words):
+    with pytest.raises(SystemExit) as stop:
+        evals.main(words)
+    assert stop.value.code == 2
+
+
+def test_missing_cases_are_explained(folder):
+    (folder / "cases.json").unlink()
+    with pytest.raises(SystemExit, match="not in this repo"):
+        evals.main([])
+
+
+@pytest.mark.parametrize("option", ["--show", "--suggest", "--page"])
+def test_an_empty_batch_name_starts_no_round(folder, option):
+    with pytest.raises(SystemExit, match="No batch"):
+        evals.main([option, ""])

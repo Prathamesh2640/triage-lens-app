@@ -1,0 +1,265 @@
+"""The runs and steps tables, and every query on them."""
+
+import json
+import re
+import secrets
+import time
+
+import sqlalchemy as sa
+
+metadata = sa.MetaData()
+
+runs = sa.Table(
+    "runs",
+    metadata,
+    sa.Column("id", sa.String, primary_key=True),
+    sa.Column("mode", sa.String, nullable=False),
+    sa.Column("parent_run_id", sa.String),
+    sa.Column("repo", sa.String, nullable=False),
+    sa.Column("issue_number", sa.Integer, nullable=False),
+    sa.Column("model", sa.String, nullable=False),
+    sa.Column("prompt_version", sa.String, nullable=False),
+    sa.Column("guards_on", sa.Boolean, nullable=False),
+    sa.Column("status", sa.String, nullable=False),
+    sa.Column("stop_reason", sa.String),
+    sa.Column("result", sa.JSON),
+    sa.Column("llm_calls", sa.Integer),
+    sa.Column("tokens_in", sa.Integer),
+    sa.Column("tokens_out", sa.Integer),
+    sa.Column("cost_usd", sa.Float),
+    sa.Column("latency_ms", sa.Integer),
+    sa.Column("created_at", sa.Float, nullable=False),
+)
+
+steps = sa.Table(
+    "steps",
+    metadata,
+    sa.Column("id", sa.Integer, primary_key=True),
+    sa.Column("run_id", sa.String, sa.ForeignKey("runs.id"), nullable=False, index=True),
+    sa.Column("position", sa.Integer, nullable=False),
+    sa.Column("kind", sa.String, nullable=False),
+    sa.Column("name", sa.String, nullable=False),
+    sa.Column("args", sa.JSON),
+    sa.Column("fingerprint", sa.String),
+    sa.Column("result", sa.Text),
+    sa.Column("was_repeat", sa.Boolean, nullable=False, default=False),
+    sa.Column("is_error", sa.Boolean, nullable=False, default=False),
+    sa.Column("tokens_in", sa.Integer, nullable=False, default=0),
+    sa.Column("tokens_out", sa.Integer, nullable=False, default=0),
+    sa.Column("cost_usd", sa.Float, nullable=False, default=0),
+    sa.Column("ms", sa.Integer, nullable=False, default=0),
+)
+
+eval_results = sa.Table(
+    "eval_results",
+    metadata,
+    sa.Column("id", sa.Integer, primary_key=True),
+    sa.Column("batch_id", sa.String, nullable=False, index=True),
+    sa.Column("case_id", sa.String, nullable=False),
+    sa.Column("run_id", sa.String, sa.ForeignKey("runs.id"), nullable=False),
+    sa.Column("scores", sa.JSON, nullable=False),
+    sa.Column("created_at", sa.Float, nullable=False),
+)
+
+# Only for the limit of runs per hour. Holds a keyed hash, never an address.
+visits = sa.Table(
+    "visits",
+    metadata,
+    sa.Column("id", sa.Integer, primary_key=True),
+    sa.Column("visitor", sa.String, nullable=False, index=True),
+    sa.Column("created_at", sa.Float, nullable=False),
+)
+
+# Lets the database itself refuse a second suggestion, even for two clicks at the same moment.
+_active = runs.c.status.in_(["running", "done"]) & (runs.c.mode == "suggest")
+sa.Index(
+    "one_suggestion_per_explanation",
+    runs.c.parent_run_id,
+    unique=True,
+    sqlite_where=_active,
+    postgresql_where=_active,
+)
+
+engine: sa.Engine  # Set by connect().
+
+
+def connect(url: str) -> None:
+    global engine
+    # Hosts hand out links without the driver, which SQLAlchemy needs to be told.
+    url = re.sub(r"^postgres(ql)?://", "postgresql+psycopg://", url)
+    postgres = url.startswith("postgresql")
+    # Hosts share connections, so a statement prepared on one is missing on the next.
+    options = {"connect_args": {"prepare_threshold": None}} if postgres else {}
+    new = sa.create_engine(url, pool_pre_ping=True, **options)  # A hosted database may have slept.
+    with new.begin() as connection:
+        if postgres:  # Servers that start at the same moment create the tables one by one.
+            connection.execute(sa.select(sa.func.pg_advisory_xact_lock(1)))
+        metadata.create_all(connection)
+        for index in runs.indexes:  # create_all skips new indexes of a table that already exists.
+            index.create(connection, checkfirst=True)
+    engine = new  # Last, because the website takes it as a sign that the tables exist.
+
+
+def create_run(
+    *,
+    mode: str,
+    repo: str,
+    issue_number: int,
+    model: str,
+    prompt_version: str,
+    guards_on: bool = True,
+    parent_run_id: str | None = None,
+) -> dict:
+    row = {
+        "id": secrets.token_urlsafe(12),
+        "mode": mode,
+        "parent_run_id": parent_run_id,
+        "repo": repo,
+        "issue_number": issue_number,
+        "model": model,
+        "prompt_version": prompt_version,
+        "guards_on": guards_on,
+        "status": "running",
+        "created_at": time.time(),
+    }
+    with engine.begin() as connection:
+        connection.execute(runs.insert().values(row))
+    live = {"stop_reason": None, "result": None, "ended": False, "before": None}
+    return row | live | {"started": time.monotonic()}
+
+
+def totals(run_id: str) -> dict:
+    query = sa.select(
+        sa.func.count().filter(steps.c.kind == "llm").label("llm_calls"),
+        sa.func.coalesce(sa.func.sum(steps.c.tokens_in), 0).label("tokens_in"),
+        sa.func.coalesce(sa.func.sum(steps.c.tokens_out), 0).label("tokens_out"),
+        sa.func.coalesce(sa.func.sum(steps.c.cost_usd), 0.0).label("cost_usd"),
+    ).where(steps.c.run_id == run_id)
+    with engine.connect() as connection:
+        return dict(connection.execute(query).mappings().one())
+
+
+def finish_run(run: dict) -> None:
+    values = totals(run["id"]) | {key: run[key] for key in ("status", "stop_reason", "result")}
+    values["latency_ms"] = round((time.monotonic() - run["started"]) * 1000)
+    with engine.begin() as connection:
+        # A run already given up as stuck must not come back to life.
+        open_run = (runs.c.id == run["id"]) & (runs.c.status == "running")
+        connection.execute(runs.update().where(open_run).values(values))
+
+
+def get_run(run_id: str) -> dict | None:
+    with engine.connect() as connection:
+        row = connection.execute(runs.select().where(runs.c.id == run_id)).mappings().first()
+    return dict(row) if row else None
+
+
+def get_explanation(repo: str, number: int, prompt_version: str, since: float) -> dict | None:
+    """The newest finished explanation of an issue made since then."""
+    query = runs.select().where(
+        sa.func.lower(runs.c.repo) == repo.lower(),  # GitHub ignores upper and lower case here.
+        runs.c.issue_number == number,
+        runs.c.mode == "explain",
+        runs.c.status == "done",
+        runs.c.prompt_version == prompt_version,
+        runs.c.created_at > since,
+        # An eval may use another model, hide newer issues or switch the guards off.
+        runs.c.id.not_in(sa.select(eval_results.c.run_id)),
+    )
+    with engine.connect() as connection:
+        newest = query.order_by(runs.c.created_at.desc())
+        row = connection.execute(newest).mappings().first()
+    return dict(row) if row else None
+
+
+def get_suggestion(parent_run_id: str) -> dict | None:
+    """The running or finished suggestion for an explanation."""
+    with engine.connect() as connection:
+        query = runs.select().where(runs.c.parent_run_id == parent_run_id, _active)
+        row = connection.execute(query).mappings().first()
+    return dict(row) if row else None
+
+
+def give_up_stuck_suggestion(parent_run_id: str, max_seconds: int) -> None:
+    stuck = (
+        (runs.c.parent_run_id == parent_run_id)
+        & (runs.c.status == "running")
+        & (runs.c.created_at < time.time() - max_seconds)
+    )
+    message = "This took too long. Try again."
+    values = {"status": "error", "stop_reason": "time", "result": {"message": message}}
+    with engine.begin() as connection:
+        connection.execute(runs.update().where(stuck).values(values))
+
+
+def add_step(run_id: str, **fields) -> None:
+    last = sa.select(sa.func.coalesce(sa.func.max(steps.c.position), 0) + 1)
+    position = last.where(steps.c.run_id == run_id).scalar_subquery()
+    for key in ("name", "result"):  # Postgres refuses NUL, and nothing can print half a character.
+        text = (fields.get(key) or "").replace("\0", "")
+        fields[key] = text.encode("utf-8", "replace").decode()
+    if "args" in fields:  # Postgres refuses NaN and Infinity in JSON.
+        fields["args"] = json.loads(json.dumps(fields["args"]), parse_constant=str)
+    with engine.begin() as connection:
+        connection.execute(steps.insert().values(run_id=run_id, position=position, **fields))
+
+
+def get_steps(run_id: str) -> list[dict]:
+    query = steps.select().where(steps.c.run_id == run_id).order_by(steps.c.position)
+    with engine.connect() as connection:
+        return [dict(row) for row in connection.execute(query).mappings()]
+
+
+def count_calls(run_id: str, fingerprint: str) -> int:
+    return sum(step["fingerprint"] == fingerprint for step in get_steps(run_id))
+
+
+def first_result(run_id: str, fingerprint: str) -> str:
+    return next(s["result"] for s in get_steps(run_id) if s["fingerprint"] == fingerprint)
+
+
+def cost_since(moment: float) -> float:
+    """What all runs since then cost, unfinished ones too."""
+    query = sa.select(sa.func.coalesce(sa.func.sum(steps.c.cost_usd), 0.0))
+    with engine.connect() as connection:
+        return connection.execute(query.join(runs).where(runs.c.created_at > moment)).scalar_one()
+
+
+def add_visit(visitor: str, now: float, most: int, seconds: int) -> int | None:
+    """Count one run of this visitor and return its ID, or None if that is more than allowed."""
+    with engine.begin() as connection:
+        connection.execute(visits.delete().where(visits.c.created_at <= now - seconds))
+        row = {"visitor": visitor, "created_at": now}
+        key = connection.execute(visits.insert().values(row).returning(visits.c.id)).scalar_one()
+    # Saved before counting, so that clicks at the same moment all see each other.
+    count = sa.select(sa.func.count()).where(visits.c.visitor == visitor)
+    with engine.begin() as connection:
+        allowed = connection.execute(count).scalar_one() <= most
+    if not allowed:
+        drop_visit(key)
+    return key if allowed else None
+
+
+def drop_visit(key: int) -> None:
+    with engine.begin() as connection:
+        connection.execute(visits.delete().where(visits.c.id == key))
+
+
+def visits_since(moment: float) -> int:
+    query = sa.select(sa.func.count()).where(visits.c.created_at > moment)
+    with engine.connect() as connection:
+        return connection.execute(query).scalar_one()
+
+
+def add_eval_result(batch_id: str, case_id: str, run_id: str, scores: dict) -> None:
+    row = {"batch_id": batch_id, "case_id": case_id, "run_id": run_id, "scores": scores}
+    with engine.begin() as connection:
+        connection.execute(eval_results.insert().values(**row, created_at=time.time()))
+
+
+def get_eval_results(batch_id: str) -> list[dict]:
+    query = eval_results.select().where(eval_results.c.batch_id == batch_id)
+    with engine.connect() as connection:
+        return [
+            dict(row) for row in connection.execute(query.order_by(eval_results.c.id)).mappings()
+        ]

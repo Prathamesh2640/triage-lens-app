@@ -1,0 +1,11 @@
+# Without this, Vercel reads pyproject.toml and installs no packages.
+pyproject.toml
+
+# Never upload these, also not with the vercel command from a PC.
+.env
+.env.*
+*.db
+*.db-*
+*.log
+tests/
+evals/

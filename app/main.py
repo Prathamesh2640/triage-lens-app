@@ -1,0 +1,222 @@
+"""The website: one page and a small JSON API."""
+
+import hashlib
+import hmac
+import ipaddress
+import logging
+import os
+import secrets
+import time
+from pathlib import Path
+from typing import Annotated, Literal
+
+import httpx
+from agno.models.base import Model
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Path as UrlPath
+from fastapi.responses import FileResponse, HTMLResponse
+from pydantic import BaseModel, Field
+
+from app import agent, cli, db
+from app.github import make_client, parse_issue_link
+from app.guards import MAX_COST_USD, STUCK_SECONDS
+from app.models import build_model
+
+log = logging.getLogger(__name__)
+
+WEB = Path(__file__).parent.parent / "web"
+BOT_CHECK = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
+RUNS_PER_HOUR = 10
+DAILY_COST_USD = 0.50
+REUSE_SECONDS = 86400  # After a day the issue may have changed, so it is explained again.
+NOT_SET_UP = "The site is not available right now. Please try again later."
+NOT_FINISHED = "This one could not be finished. Please try again, or try another issue."
+NOT_OPENED = (
+    "This issue could not be opened. Check the link and make sure the issue is public, "
+    "or try again later."
+)
+
+
+def start_logging() -> None:
+    logging.basicConfig(format="%(asctime)s %(message)s")
+    cli.filter_logs()
+
+
+def ready() -> None:
+    """Connect on the first request. The tables are created then, if they are missing."""
+    if hasattr(db, "engine"):
+        return
+    start_logging()
+    if os.getenv("VERCEL") and not os.getenv("DATABASE_URL"):  # It cannot save to a local file.
+        log.error("DATABASE_URL is missing")
+        raise HTTPException(503, NOT_SET_UP)
+    cli.open_database()
+
+
+# Without the automatic API pages: visitors need only our own page.
+app = FastAPI(dependencies=[Depends(ready)], docs_url=None, redoc_url=None, openapi_url=None)
+
+
+RunId = Annotated[str, UrlPath(pattern=r"^[\w-]+$")]
+
+
+class Click(BaseModel):
+    token: str = Field(max_length=2048)
+
+
+class NewRun(Click):
+    link: str = Field(max_length=300)
+
+
+def check_human(token: str) -> None:
+    secret = os.getenv("TURNSTILE_SECRET_KEY")
+    try:
+        if not secret:
+            raise ValueError("TURNSTILE_SECRET_KEY is missing")
+        fields = {"secret": secret, "response": token}
+        reply = httpx.post(BOT_CHECK, data=fields, timeout=10)
+        if reply.is_server_error:
+            reply.raise_for_status()
+        answer = reply.json()  # A wrong key arrives as 400, with the reason inside.
+    except (httpx.HTTPError, ValueError) as error:
+        log.exception("The bot check failed to run")
+        raise HTTPException(
+            503, "We cannot check that you are a person right now. Please try again later."
+        ) from error
+    if answer.get("success") is not True:
+        reasons = answer.get("error-codes") or []
+        log.error("The bot check said no: %s", reasons)
+        if "invalid-input-secret" in reasons:
+            raise HTTPException(503, NOT_SET_UP)
+        raise HTTPException(403, "We could not confirm that you are a person. Please try again.")
+
+
+def visitor_of(request: Request) -> str:
+    """A keyed hash, so the address itself is never saved."""
+    # Vercel sets this header itself, so visitors cannot invent an address.
+    address = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    address = address or (request.client.host if request.client else "")
+    try:
+        if ipaddress.ip_address(address).version == 6:  # One home owns a whole /64 network.
+            address = str(ipaddress.ip_network(f"{address}/64", strict=False))
+    except ValueError:
+        pass  # Not an address: use the text as it is.
+    key = os.environ["TURNSTILE_SECRET_KEY"].encode()
+    return hmac.new(key, address.encode(), hashlib.sha256).hexdigest()
+
+
+def check_budget(request: Request) -> None:
+    now = time.time()
+    if db.cost_since(now - 86400) + MAX_COST_USD > DAILY_COST_USD:
+        raise HTTPException(429, "The site has reached its daily limit. Try again tomorrow.")
+    visit = db.add_visit(visitor_of(request), now, RUNS_PER_HOUR, 3600)
+    if visit is None:
+        raise HTTPException(
+            429,
+            f"You can ask {RUNS_PER_HOUR} times an hour, suggestions included. Try again later.",
+        )
+    # A run that just started has not saved its cost yet, so its limit is counted as spent.
+    started = db.visits_since(now - STUCK_SECONDS)
+    if db.cost_since(now - 86400) + started * MAX_COST_USD > DAILY_COST_USD:
+        db.drop_visit(visit)
+        raise HTTPException(429, "The site is busy. Try again in a few minutes.")
+
+
+def connect() -> tuple[Model, httpx.Client]:
+    """A new pair for each run, because the guards of a run are attached to its model."""
+    keys = os.getenv("GEMINI_API_KEY"), os.getenv("GITHUB_TOKEN")
+    if not all(keys):
+        log.error("GEMINI_API_KEY or GITHUB_TOKEN is missing")
+        raise HTTPException(503, NOT_SET_UP)
+    return build_model(str(keys[0])), make_client(str(keys[1]))
+
+
+def _message(run: dict) -> str | None:
+    """Why there is no answer, without a word about how the product works inside."""
+    if run["status"] == "done":
+        return None
+    if run["stop_reason"] in cli.STOP_MESSAGES:
+        return NOT_FINISHED
+    if (run["mode"], run["status"]) == ("explain", "not_answered"):
+        opened = [s for s in db.get_steps(run["id"]) if s["name"] == "get_issue"]
+        if all(step["is_error"] for step in opened):  # Then the AI only repeats an error text.
+            return NOT_OPENED
+    return (run["result"] or {}).get("message")
+
+
+def view(run_id: str) -> dict:
+    """What a visitor may see. The steps stay with the owner: python -m app.cli trace <run id>."""
+    run = db.get_run(run_id)
+    if not run:
+        raise HTTPException(
+            404, "This explanation was not found. Paste the issue link to get a new one."
+        )
+    kept = {key: run[key] for key in ("id", "mode", "repo", "issue_number", "status")}
+    result = run["result"] if run["status"] == "done" else None
+    if result and run["mode"] == "explain":
+        # GitHub's own line, after our mark and the title. The text below it is a stranger's.
+        kept["closed"] = agent.issue_text(run).split("\n")[2] == "State: closed"
+    return kept | {"result": result, "message": _message(run)}
+
+
+@app.post("/api/runs")
+def start_run(click: NewRun, request: Request) -> dict:
+    issue = parse_issue_link(click.link)
+    if not issue:
+        raise HTTPException(
+            400,
+            "This is not a link to a GitHub issue. "
+            "It should look like https://github.com/owner/repo/issues/123",
+        )
+    check_human(click.token)
+    saved = db.get_explanation(*issue, agent.EXPLAIN_VERSION, time.time() - REUSE_SECONDS)
+    if saved:
+        return view(saved["id"])
+    check_budget(request)
+    model, client = connect()
+    with client:
+        return view(agent.explain(*issue, model, client)["id"])
+
+
+@app.post("/api/runs/{run_id}/suggestion")
+def start_suggestion(run_id: RunId, click: Click, request: Request) -> dict:
+    check_human(click.token)
+    saved = db.get_suggestion(run_id)
+    if saved and saved["status"] == "done":
+        return view(saved["id"])
+    try:
+        agent.finished_explanation(run_id)
+        check_budget(request)
+        model, client = connect()
+        with client:
+            return view(agent.suggest(run_id, model, client)["id"])
+    except agent.CannotSuggest as error:
+        raise HTTPException(409, str(error)) from error
+
+
+@app.get("/api/runs/{run_id}")
+def read_run(run_id: RunId) -> dict:
+    return view(run_id)
+
+
+@app.get("/figtree-{weight}.woff2")
+def font(weight: Literal["400", "600"]) -> FileResponse:
+    keep = {"Cache-Control": "public, max-age=604800"}
+    return FileResponse(WEB / f"figtree-{weight}.woff2", media_type="font/woff2", headers=keep)
+
+
+@app.get("/")
+def page() -> HTMLResponse:
+    if not os.getenv("TURNSTILE_SITE_KEY"):
+        log.error("TURNSTILE_SITE_KEY is missing")
+    nonce = secrets.token_urlsafe(16)
+    text = (WEB / "index.html").read_text(encoding="utf-8").replace("__NONCE__", nonce)
+    text = text.replace("__SITE_KEY__", os.getenv("TURNSTILE_SITE_KEY", ""))
+    cloudflare = "https://challenges.cloudflare.com"
+    rules = (
+        f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
+        f"connect-src 'self' {cloudflare}; frame-src {cloudflare}; img-src data:; font-src 'self'; "
+        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    )
+    headers = {"Content-Security-Policy": rules, "X-Content-Type-Options": "nosniff"}
+    return HTMLResponse(text, headers=headers | {"Referrer-Policy": "no-referrer"})

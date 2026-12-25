@@ -1,0 +1,396 @@
+"""Run the test cases and print the metrics."""
+
+import argparse
+import json
+import math
+import statistics
+import time
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import httpx
+from agno.models.base import Model
+
+from app import agent, cli, db, guards
+from app.github import parse_issue_link
+from app.models import JUDGE_MODEL_ID, SECOND_MODEL_ID
+from evals.judge import agreement_lines, judge_run
+from evals.scoring import write_page
+from evals.trajectory import broken_rules, repeats, was_outage
+
+FOLDER = Path(__file__).parent
+GAVE_UP = ("stopped", "error")  # Outages are left out before this is used.
+CALLS_PER_MINUTE = 12  # Gemini's free tier allows 15.
+GROQ_TOKENS_PER_MINUTE = 8000  # Its free tier. Also 100 calls a day for each model.
+DEMO_REPO = "/triage-lens-demo/"  # Deleted. Its 4 issues are kept in demo_issues.json.
+
+
+def score(case: dict, run: dict, steps: list[dict]) -> dict:
+    """Compare one run with the expected answer. None means the check does not apply."""
+    result, answers = run["result"] or {}, case["should_answer"]
+    claimed = result.get("duplicate_of")
+    calls = [step for step in steps if step["kind"] in ("tool", "guard")]
+    bad = [
+        step
+        for step in calls
+        # An outage is not the LLM's mistake.
+        if step["was_repeat"] or (step["is_error"] and not was_outage(step))
+    ]
+    # Repeating a failed read is blocked, so one outage means the issue was never read.
+    unreadable = any(
+        was_outage(step) and step["args"].get("number") == run["issue_number"]
+        for step in calls
+        if step["name"] == "get_issue"
+    )
+    found_missing = bool(result.get("missing_info"))
+    return {
+        "case_id": case["id"],
+        "run_id": run["id"],
+        "status": run["status"],
+        "outage": run.get("stop_reason") == "outage" or unreadable,
+        "is_duplicate": case["duplicate_of"] is not None,
+        "claimed_duplicate": claimed is not None,
+        "type_ok": result.get("type") in case["type"] if case["type"] else None,
+        "duplicate_ok": claimed == case["duplicate_of"],
+        "missing_ok": (run["status"] == "done" and found_missing == case["missing_info"])
+        if answers
+        else None,
+        "answer_ok": run["status"] == ("done" if answers else "not_answered"),
+        "rules": broken_rules(run, steps),
+        "calls": len(calls),
+        "good_calls": len(calls) - len(bad),
+        "repeats": repeats(steps),
+        "llm_calls": run.get("llm_calls"),
+        "cost": run.get("cost_usd"),
+        "tokens": (run.get("tokens_in") or 0) + (run.get("tokens_out") or 0),
+        "ms": run.get("latency_ms"),
+    }
+
+
+_ready: dict[str, float] = {}  # When each spaced model may be called again.
+
+
+def spaced(model: Model) -> Model:
+    """Wait before each call until the free tier has room, and add up the waiting."""
+    call_llm = model.invoke
+    model.waited_ms = 0  # type: ignore[attr-defined]
+
+    def invoke(*args, **kwargs):
+        wait = max(0, _ready.get(model.id, 0) - time.monotonic())
+        time.sleep(wait)
+        model.waited_ms += round(wait * 1000)  # type: ignore[attr-defined]
+        response = call_llm(*args, **kwargs)
+        if usage := response.response_usage:
+            used = usage.input_tokens + usage.output_tokens
+            _ready[model.id] = time.monotonic() + used / GROQ_TOKENS_PER_MINUTE * 60
+        return response
+
+    model.invoke = invoke  # type: ignore[method-assign]
+    # The waiting would use up the time limit of a run. The limits on calls and cost stay.
+    guards.MAX_SECONDS = 600
+    return model
+
+
+def run_case(case: dict, model: Model, client: httpx.Client, batch: str) -> dict:
+    link = parse_issue_link(case["link"])
+    if not link:
+        raise SystemExit(f"Case {case['id']} has a bad link.")
+    run_id = agent.explain(link[0], link[1], model, client, before=case["created"])["id"]
+    row = score(case, db.get_run(run_id) or {}, db.get_steps(run_id))
+    row["ms"] = max(0, row["ms"] - getattr(model, "waited_ms", 0))
+    db.add_eval_result(batch, case["id"], run_id, row)
+    return row
+
+
+def _line(name: str, good: int, total: int) -> str:
+    return f"{name:<27}" + (f"{good / total:.0%} ({good}/{total})" if total else "not measured")
+
+
+def _spread(name: str, values: list[float], unit: str) -> str:
+    if not values:
+        return f"{name:<27}not measured"
+    high = sorted(values)[math.ceil(0.95 * len(values)) - 1]
+    average, worst = (
+        f"{value:,.0f}" if value >= 1000 else f"{value:.4g}"
+        for value in (statistics.mean(values), high)
+    )
+    return f"{name:<27}average {average} {unit}, 95th percentile {worst}"
+
+
+def metric_lines(rows: list[dict]) -> list[str]:
+    ran = [row for row in rows if not row["outage"]]
+    typed = [row for row in ran if row["type_ok"] is not None]
+    asked = [row for row in ran if row["missing_ok"] is not None]
+    copies = [row for row in ran if row["is_duplicate"]]
+    others = [row for row in ran if not row["is_duplicate"]]
+    calls = sum(row["calls"] for row in ran)
+    return [
+        _line("Type accuracy", sum(row["type_ok"] for row in typed), len(typed)),
+        _line("Duplicate recall", sum(row["duplicate_ok"] for row in copies), len(copies)),
+        _line("False duplicates", sum(row["claimed_duplicate"] for row in others), len(others)),
+        _line("Missing-info accuracy", sum(row["missing_ok"] for row in asked), len(asked)),
+        _line("Answer decision accuracy", sum(row["answer_ok"] for row in ran), len(ran)),
+        _line("Tool call accuracy", sum(row["good_calls"] for row in ran), calls),
+        _line("Trajectory pass rate", sum(not row["rules"] for row in ran), len(ran)),
+        _line("Repeat rate", sum(row["repeats"] for row in ran), calls),
+        _line("Stuck rate", sum(row["status"] in GAVE_UP for row in ran), len(ran)),
+        _spread("Cost per run", [row["cost"] for row in ran], "USD"),
+        _spread("Tokens per run", [row["tokens"] for row in ran], "tokens"),
+        _spread("Time per run", [row["ms"] / 1000 for row in ran], "s"),
+    ]
+
+
+def problems(rows: list[dict]) -> list[dict]:
+    found = []
+    checks = {"type_ok": "type", "duplicate_ok": "duplicate", "missing_ok": "missing info"}
+    for row in rows:
+        wrong = [
+            name for key, name in (checks | {"answer_ok": "decision"}).items() if row[key] is False
+        ]
+        wrong += [f"rule {number}" for number in row["rules"]]
+        if row["outage"]:
+            wrong = ["outage"]
+        if wrong:
+            found.append(
+                {"case": row["case_id"], "run": row["run_id"], "problem": ", ".join(wrong)}
+            )
+    return found
+
+
+def report(rows: list[dict]) -> str:
+    return "\n".join(
+        [
+            *metric_lines(rows),
+            f"\nOutages, not counted above: {sum(row['outage'] for row in rows)}",
+            "\nCases with a problem:",
+            *(f"  {bad['case']:<12} {bad['run']}  {bad['problem']}" for bad in problems(rows)),
+        ]
+    )
+
+
+def scores_of_batch(scores: dict, rows: list[dict]) -> dict:
+    """Keep only the hand scores of these runs, and of the suggestions made from them."""
+    ids = {row["run_id"] for row in rows}
+    parents = {key: (db.get_run(key) or {}).get("parent_run_id") for key in scores["suggestions"]}
+    return scores | {
+        "explanations": {key: row for key, row in scores["explanations"].items() if key in ids},
+        "suggestions": {k: row for k, row in scores["suggestions"].items() if parents[k] in ids},
+    }
+
+
+def hand_lines(scores: dict) -> list[str]:
+    read, ideas = list(scores["explanations"].values()), list(scores["suggestions"].values())
+    found, expected = (sum(row[key] for row in read) for key in ("facts", "expected"))
+    clarity = "not measured"
+    if read:
+        clarity = f"{statistics.mean(row['clarity'] for row in read):.2g} ({len(read)} read)"
+    return [
+        _line("Key facts covered", found, expected),
+        _line("Unsupported claims", sum(row["unsupported"] for row in read), len(read)),
+        _line("Advice leaks", sum(row["advice"] for row in read), len(read)),
+        f"{'Clarity (1 to 3)':<27}{clarity}",
+        _line("Useful suggestions", sum(row["useful"] for row in ideas), len(ideas)),
+    ]
+
+
+def scorer(scores: dict) -> str:
+    return scores.get("scored_by", "one person")
+
+
+def hand_report(scores: dict) -> str:
+    title = f"\nScored by {scorer(scores)}, so this is an opinion:"
+    return "\n".join([title, *hand_lines(scores)])
+
+
+def pretend_github(issues: list[dict], broken: Sequence[str] = ()) -> httpx.Client:
+    """A GitHub with only these issues, no files and empty searches, or one that is down."""
+    by_path = {f"/issues/{issue['number']}": issue for issue in issues}
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/search/issues":
+            down = "search_down" in broken
+            return httpx.Response(503) if down else httpx.Response(200, json={"items": []})
+        if path.endswith("/commits"):
+            return httpx.Response(409)  # What GitHub answers for a repo without files.
+        issue = by_path.get(path[path.rfind("/issues/") :])
+        if not issue:
+            return httpx.Response(404)
+        return httpx.Response(503) if "issue_down" in broken else httpx.Response(200, json=issue)
+
+    return httpx.Client(transport=httpx.MockTransport(answer), base_url="https://api.github.com")
+
+
+def broken_github(case: dict) -> httpx.Client:
+    issue = {"number": 1, "state": "open", "created_at": "2026-01-01T00:00:00Z"}
+    return pretend_github([issue | {key: case[key] for key in ("title", "body")}], case["break"])
+
+
+def pause(started: float, llm_calls: int) -> None:
+    time.sleep(max(0, llm_calls * 60 / CALLS_PER_MINUTE - (time.monotonic() - started)))
+
+
+def load(name: str) -> Any:
+    path = FOLDER / name
+    if not path.exists():
+        raise SystemExit(f"{path} is missing. The cases are not in this repo: see the README.")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def run_stress(guards_on: bool) -> None:
+    rows = []
+    for case in load("stress.json"):
+        started, (model, _) = time.monotonic(), cli.connect()
+        with broken_github(case) as client:
+            run = agent.explain("own/repo", 1, model, client, guards_on=guards_on)
+        saved = db.get_run(run["id"]) or {}
+        rows.append(saved)
+        end = saved["stop_reason"] or saved["status"]
+        print(
+            f"{case['id']:<16} {saved['llm_calls']:>2} LLM calls  {end:<13} {run['id']}", flush=True
+        )
+        pause(started, saved["llm_calls"])
+    ran = [row for row in rows if row["stop_reason"] != "outage"]
+    print(f"\nGuards {'on' if guards_on else 'off'}")
+    print(_spread("LLM calls per run", [row["llm_calls"] for row in ran], "calls"))
+    print(_spread("Cost per run", [row["cost_usd"] for row in ran], "USD"))
+    print(_line("Stuck rate", sum(row["status"] in GAVE_UP for row in ran), len(ran)))
+    print(f"Outages, not counted above: {len(rows) - len(ran)}")
+
+
+def run_cases(chosen: str, second: bool) -> None:
+    batch = f"{chosen}-{time.strftime('%Y-%m-%d-%H%M%S')}"
+    print(f"Batch {batch}", flush=True)
+    run_missing(batch, second, finished=set())
+
+
+def resume(batch: str) -> None:
+    """Free tiers have a daily limit, so a round can go on later where it stopped."""
+    cli.open_database()
+    rows = rows_of(batch)
+    second = (db.get_run(rows[0]["run_id"]) or {})["model"] == SECOND_MODEL_ID
+    run_missing(batch, second, {row["case_id"] for row in rows if not row["outage"]})
+
+
+def run_missing(batch: str, second: bool, finished: set[str]) -> None:
+    for case in load("cases.json"):
+        if case["set"] == batch.split("-")[0] and case["id"] not in finished:
+            started, (model, client) = (
+                time.monotonic(),
+                cli.connect(SECOND_MODEL_ID if second else None),
+            )
+            model = spaced(model) if second else model
+            if DEMO_REPO in case["link"]:
+                client = pretend_github(load("demo_issues.json"))
+            with client:
+                row = run_case(case, model, client, batch)
+            print(f"{row['case_id']:<12} {row['status']:<13} {row['run_id']}", flush=True)
+            if row["outage"]:
+                print(f"Stopped at an outage. Go on later with: --resume {batch}")
+                break
+            pause(started, row["llm_calls"])
+    print()
+    show_batch(batch)
+
+
+def rows_of(batch: str) -> list[dict]:
+    # A case that was run again counts once, with its newest result.
+    rows = {result["case_id"]: result["scores"] for result in db.get_eval_results(batch)}
+    if not rows:
+        raise SystemExit(f"No batch named {batch}.")
+    return list(rows.values())
+
+
+def suggest_for_batch(batch: str) -> None:
+    """Ask for one suggestion for every explanation, so that a person can score them."""
+    created = {case["id"]: case["created"] for case in load("cases.json")}
+    for row in rows_of(batch):
+        if row["status"] == "done":
+            started, (model, client) = time.monotonic(), cli.connect()
+            with client:
+                run = agent.suggest(row["run_id"], model, client, before=created[row["case_id"]])
+            print(f"{row['case_id']:<12} {run['status']:<13} {run['id']}", flush=True)
+            pause(started, run["llm_calls"])
+
+
+def judge_batch(batch: str) -> None:
+    """Let a second AI score the explanations and suggestions, and compare it with the scores."""
+    facts = {case["id"]: case["key_facts"] for case in load("cases.json")}
+    path = FOLDER / "judge_scores.json"
+    empty: dict = {"explanations": {}, "suggestions": {}, "why": {}}
+    scores = load(path.name) if path.exists() else empty
+    model = None
+    for row in rows_of(batch):
+        if row["status"] != "done" or row["run_id"] in scores["explanations"]:
+            continue
+        model = model or spaced(cli.connect(JUDGE_MODEL_ID)[0])
+        verdict = judge_run(row["run_id"], facts[row["case_id"]], model)
+        print(f"{row['case_id']:<12} {verdict['why'] if verdict else 'not scored'}", flush=True)
+        if not verdict:
+            continue
+        scores["scored_by"] = f"{model.id}, not a person"
+        scores["explanations"][row["run_id"]] = verdict["explanation"]
+        scores["why"][row["run_id"]] = verdict["why"]
+        if idea := verdict["suggestion"]:
+            scores["suggestions"][idea["run"]] = {"useful": idea["useful"]}
+        path.write_text(json.dumps(scores, indent=1), encoding="utf-8")
+    judged = scores_of_batch(scores, rows_of(batch))
+    print(hand_report(judged))
+    if (FOLDER / "scores.json").exists():
+        print("\n" + "\n".join(agreement_lines(judged, load("scores.json"))))
+
+
+def show_batch(batch: str) -> None:
+    rows = rows_of(batch)
+    run = db.get_run(rows[0]["run_id"]) or {}
+    title = f"Batch {batch}, {run['prompt_version']}, {run['model']}, {len(rows)} cases"
+    print(f"{title}\n{report(rows)}")
+    if (FOLDER / "scores.json").exists():
+        print(hand_report(scores_of_batch(load("scores.json"), rows)))
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(prog="python -m evals.run")
+    only = parser.add_mutually_exclusive_group()
+    only.add_argument("--final", action="store_true", help="run the 10 cases kept aside")
+    only.add_argument("--stress", action="store_true", help="run the 5 forced-failure cases")
+    only.add_argument("--show", metavar="BATCH", help="print a saved batch and the hand scores")
+    only.add_argument("--suggest", metavar="BATCH", help="make suggestions for a saved batch")
+    only.add_argument("--page", metavar="BATCH", help="make the page for scoring a batch by hand")
+    only.add_argument("--resume", metavar="BATCH", help="run the cases a batch still misses")
+    only.add_argument("--judge", metavar="BATCH", help="let a second AI score a saved batch")
+    parser.add_argument("--second", action="store_true", help="use the second model")
+    parser.add_argument("--guards", choices=["on", "off"], help="only with --stress")
+    options = parser.parse_args(argv)
+    if options.guards and not options.stress:
+        parser.error("--guards works only with --stress")
+    others = (options.show, options.suggest, options.page, options.resume, options.judge)
+    if options.second and (options.stress or any(others)):
+        parser.error("--second works only when running the cases")
+    if options.stress:
+        run_stress(options.guards != "off")
+    elif options.resume is not None:
+        resume(options.resume)
+    elif options.judge is not None:
+        cli.open_database()
+        judge_batch(options.judge)
+    elif options.show is not None:
+        cli.open_database()
+        show_batch(options.show)
+    elif options.suggest is not None:
+        cli.open_database()
+        suggest_for_batch(options.suggest)
+    elif options.page is not None:
+        cli.open_database()
+        write_page(rows_of(options.page), load("cases.json"), options.page)
+    else:
+        run_cases("final" if options.final else "tuning", options.second)
+
+
+if __name__ == "__main__":
+    cli.log_to_file()
+    try:
+        main()
+    except KeyboardInterrupt:
+        raise SystemExit("Cancelled. Finished cases are saved.") from None

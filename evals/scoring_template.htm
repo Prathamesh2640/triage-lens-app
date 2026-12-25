@@ -1,0 +1,39 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Score the explanations</title>
+<style>
+:root{color-scheme:light dark}
+body{font:16px/1.55 system-ui;max-width:46rem;margin:0 auto;padding:1.5rem 1rem 7rem}
+article{border-top:1px solid #8886;padding:1.5rem 0}
+h2{font-size:1.1rem;margin:0 0 .5rem}h3{font-size:1rem;margin:1.2rem 0 .3rem}
+dl{margin:.5rem 0}dt{font-weight:600;margin-top:.5rem}dd{margin:0;overflow-wrap:anywhere;white-space:pre-wrap}
+fieldset{border:1px solid #8886;border-radius:6px;margin:.6rem 0;padding:.4rem .8rem}
+label{display:inline-block;margin:.25rem 1rem .25rem 0;cursor:pointer}.fact{display:block}
+input{width:1.1rem;height:1.1rem;vertical-align:-.2rem}
+footer{position:fixed;inset:auto 0 0;background:Canvas;border-top:1px solid #8886;padding:.8rem 1rem;text-align:center}
+button{font:inherit;padding:.5rem 1.2rem;margin-left:1rem;cursor:pointer}
+</style>
+<h1>Score the explanations</h1>
+<p>Open the issue, read the explanation, then answer the questions. Your answers are saved in this browser as you go. At the end, press <b>Download scores</b> and move the file <code>scores.json</code> into the <code>evals</code> folder.</p>
+<main></main><footer><span id="left" role="status"></span><button>Download scores</button></footer>
+<script>
+const DATA=__DATA__, KEY="scores-__BATCH__", saved=JSON.parse(localStorage.getItem(KEY)||"{}");
+const el=(t,p={},...k)=>{const n=Object.assign(document.createElement(t),p);n.append(...k);return n};
+const list=v=>v&&v.length?v.map(x=>"• "+x).join("\n"):"none";
+const dl=o=>el("dl",{},...Object.entries(o).flatMap(([k,v])=>[el("dt",{textContent:k}),el("dd",{textContent:v})]));
+let need=[];
+function pick(id,title,opts){need.push(id);const f=el("fieldset",{},el("legend",{textContent:title}));
+ for(const [v,t] of opts){const i=el("input",{type:"radio",name:id,checked:saved[id]===v});i.onchange=()=>{saved[id]=v;save()};f.append(el("label",{},i," "+t))}return f}
+function save(){localStorage.setItem(KEY,JSON.stringify(saved));const n=need.filter(i=>!(i in saved)).length;left.textContent=n?n+" answers left":"All done"}
+const yn=[[false,"No"],[true,"Yes"]];
+DATA.forEach((d,i)=>{const e=d.e,a=el("article",{},el("h2",{},(i+1)+". ",el("a",{href:d.link,target:"_blank",rel:"noreferrer",textContent:d.case})));
+ a.append(dl({"Summary":e.summary,"Type":e.type,"What happens":e.what_happens,"Expected":e.expected||"not stated","Affected area":e.affected_area||"unclear","Missing information":list(e.missing_info),"Possible duplicate of":e.duplicate_of?"#"+e.duplicate_of:"none","Related issues":list(e.related.map(n=>"#"+n))}));
+ const f=el("fieldset",{},el("legend",{textContent:"Tick each fact that the explanation mentions"}));
+ d.facts.forEach((t,j)=>{const id=d.run+":f"+j,c=el("input",{type:"checkbox",checked:!!saved[id]});c.onchange=()=>{saved[id]=c.checked;save()};f.append(el("label",{className:"fact"},c," "+t))});
+ a.append(f,pick(d.run+":u","Does it claim something the issue does not support?",yn),pick(d.run+":a","Does it give advice, a fix, or its own guess at the cause?",yn),pick(d.run+":c","How clear is it for a newcomer?",[[1,"1 Confusing"],[2,"2 Understandable"],[3,"3 Clear"]]));
+ if(d.s){a.append(el("h3",{textContent:"Suggestion"}),dl({"Possible causes":list(d.s.possible_causes),"Next steps":list(d.s.next_steps),"Confidence":d.s.confidence,"Sources":list(d.s.sources)}),pick(d.s.run+":s","Is this suggestion relevant and supported by its sources?",yn))}
+ document.querySelector("main").append(a)});
+save();
+document.querySelector("button").onclick=()=>{const n=need.filter(i=>!(i in saved));if(n.length){left.textContent=n.length+" answers left. Jumping to the first.";document.getElementsByName(n[0])[0].focus();return}
+ const o={explanations:{},suggestions:{}};
+ for(const d of DATA){o.explanations[d.run]={facts:d.facts.filter((_,j)=>saved[d.run+":f"+j]).length,expected:d.facts.length,unsupported:saved[d.run+":u"],advice:saved[d.run+":a"],clarity:saved[d.run+":c"]};if(d.s)o.suggestions[d.s.run]={useful:saved[d.s.run+":s"]}}
+ el("a",{href:URL.createObjectURL(new Blob([JSON.stringify(o,null,1)],{type:"application/json"})),download:"scores.json"}).click()};
+</script></html>

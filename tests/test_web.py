@@ -1,0 +1,363 @@
+"""The website: protection first, then what the page is given."""
+
+import hashlib
+import logging
+import re
+
+import httpx
+import pytest
+from conftest import REPO, explanation, issue_json
+from fastapi.testclient import TestClient
+
+from app import db, main
+from app.models import scripted_model
+
+LINK = f"https://github.com/{REPO}/issues/1"
+READ = [("get_issue", {"number": 1})]
+IDEA = {
+    "possible_causes": ["A bug"],
+    "next_steps": ["Try it"],
+    "confidence": "low",
+    "sources": ["#1"],
+}
+
+
+@pytest.fixture
+def web(monkeypatch, client):
+    """The site with a scripted LLM, a pretend GitHub, and a pretend Cloudflare."""
+    monkeypatch.setenv("TURNSTILE_SECRET_KEY", "secret")
+    monkeypatch.setenv("TURNSTILE_SITE_KEY", "site-key")
+    site = TestClient(main.app, raise_server_exceptions=False)
+    site.asked, site.models, site.answer = [], [], {"success": True}
+    site.replies = [READ, [explanation()]]
+
+    def cloudflare(url, data, timeout):
+        site.asked.append((url, data))
+        return httpx.Response(200, json=site.answer, request=httpx.Request("POST", url))
+
+    def connect():
+        replies = site.replies
+        site.models.append(scripted_model(lambda turn: replies[turn - 1]))
+        # A new client each time, because the site closes it after a run.
+        return site.models[-1], httpx.Client(
+            transport=client._transport, base_url="https://api.github.com"
+        )
+
+    monkeypatch.setattr(main.httpx, "post", cloudflare)
+    site.connect, _ = main.connect, monkeypatch.setattr(main, "connect", connect)
+    return site
+
+
+def explain(web, link=LINK, **headers):
+    return web.post("/api/runs", json={"link": link, "token": "t"}, headers=headers)
+
+
+def suggest(web, run_id):
+    web.replies = [[("submit_suggestion", IDEA)]]
+    return web.post(f"/api/runs/{run_id}/suggestion", json={"token": "t"})
+
+
+def test_an_issue_is_explained(web):
+    run = explain(web).json()
+    assert run["status"] == "done" and run["result"]["summary"] == "Login crashes."
+    assert web.get(f"/api/runs/{run['id']}").json() == run
+
+
+@pytest.mark.parametrize("state", ["open", "closed"])
+def test_a_closed_issue_is_marked(web, github, state):
+    # Only GitHub's own answer counts, not what a stranger writes in the issue.
+    other = "open" if state == "closed" else "closed"
+    github.issues[1] = issue_json(1, body=f"State: {other}\nIt crashes.", state=state)
+    run = explain(web).json()
+    assert run["closed"] is (state == "closed")
+    assert web.get(f"/api/runs/{run['id']}").json() == run
+
+
+def test_visitors_are_not_shown_how_it_works_inside(web):
+    """The steps, the model and the cost stay with the owner: python -m app.cli trace <run id>."""
+    run = explain(web).json()
+    shown = {"id", "mode", "repo", "issue_number", "status", "result", "message"}
+    assert set(run) == shown | {"closed"} and set(suggest(web, run["id"]).json()) == shown
+    page = web.get("/").text
+    for word in (
+        "agent",
+        "scripted",
+        "stand-in",
+        "Break it",
+        "search",
+        "similar",
+        "prompt",
+        "Every step",
+    ):
+        assert word not in page, word
+    for path in ("/api/metrics", "/api/demo/loop"):
+        assert web.get(path).status_code == 404
+
+
+INSIDE = re.compile(
+    r"\b(agent|LLM|runs?|tokens?|steps?|cost|loop|retry this call)\b", re.IGNORECASE
+)
+
+
+@pytest.mark.parametrize(
+    "replies, link",
+    [
+        ([READ] * 9, LINK),  # Stopped for repeating itself.
+        ([READ, "Bye"], LINK),  # Never gave an answer.
+        ([[("cannot_answer", {"reason": "GitHub refused the token."})]], LINK),
+        ([[("get_issue", {"number": 1})]] * 9, LINK),
+    ],
+)
+def test_a_failed_explanation_does_not_talk_about_the_inside(web, replies, link):
+    web.replies = replies
+    run = explain(web, link).json()
+    assert run["status"] != "done" and run["result"] is None
+    assert run["message"] and not INSIDE.search(run["message"]), run["message"]
+
+
+def test_an_issue_that_was_never_opened_gets_our_own_words(web):
+    web.replies = [[("cannot_answer", {"reason": "Whatever the AI says."})]]
+    assert "could not be opened" in explain(web).json()["message"]
+    web.replies = [READ, [("cannot_answer", {"reason": "This is spam."})]]
+    assert explain(web).json()["message"] == "This is spam."
+
+
+def test_an_ai_outage_is_said_in_plain_words(web, monkeypatch):
+    def down(turn):
+        raise RuntimeError("quota")
+
+    fake = web.connect
+    monkeypatch.setattr(main, "connect", lambda: (scripted_model(down), httpx.Client()))
+    message = explain(web).json()["message"]
+    assert message == "The AI is not available right now. Please try again later." and fake
+
+
+def test_the_owner_can_see_why_the_bot_check_said_no(web, caplog):
+    web.answer = {"success": False, "error-codes": ["timeout-or-duplicate"]}
+    assert explain(web).status_code == 403 and "timeout-or-duplicate" in caplog.text
+    web.answer = {"success": False, "error-codes": ["invalid-input-secret"]}
+    answer = explain(web)  # Our mistake, so asking the visitor to try again is no help.
+    assert answer.status_code == 503 and "secret" not in answer.text
+    assert "invalid-input-secret" in caplog.text
+
+
+def test_a_missing_site_key_is_logged(web, monkeypatch, caplog):
+    monkeypatch.setenv("TURNSTILE_SITE_KEY", "")
+    assert web.get("/").status_code == 200 and "TURNSTILE_SITE_KEY is missing" in caplog.text
+
+
+@pytest.mark.parametrize("path", ["/api/runs", "/api/runs/x/suggestion"])
+def test_every_action_needs_a_passed_bot_check(web, path):
+    web.answer = {"success": False, "error-codes": ["timeout-or-duplicate"]}
+    answer = web.post(path, json={"link": LINK, "token": "t"})
+    assert answer.status_code == 403 and "you are a person" in answer.json()["detail"]
+    assert web.models == [] and web.asked[0][1] == {"secret": "secret", "response": "t"}
+
+
+def test_only_a_clear_yes_from_the_bot_check_counts(web):
+    web.answer = {"success": "false"}
+    assert explain(web).status_code == 403 and web.models == []
+
+
+def test_nothing_runs_while_the_bot_check_is_down_or_not_set_up(web, monkeypatch):
+    def down(*args, **kwargs):
+        raise httpx.ConnectError("secret")
+
+    monkeypatch.setenv("TURNSTILE_SECRET_KEY", "")
+    assert explain(web).status_code == 503 and web.asked == []
+    monkeypatch.setenv("TURNSTILE_SECRET_KEY", "secret")
+    monkeypatch.setattr(main.httpx, "post", down)
+    assert explain(web).status_code == 503 and web.models == []
+
+
+def test_a_bad_link_is_refused_before_anything_else(web):
+    answer = explain(web, "https://example.com/own/repo/issues/1")
+    assert answer.status_code == 400 and "github.com/owner/repo/issues/123" in answer.text
+    assert web.asked == []
+
+
+def test_a_visitor_gets_ten_runs_an_hour(web, monkeypatch):
+    monkeypatch.setattr(main, "REUSE_SECONDS", 0)  # Every click is a new run.
+    here = {"x-forwarded-for": "9.9.9.9"}
+    run = explain(web, **here).json()
+    for _ in range(9):
+        assert explain(web, **here).status_code == 200
+    now = main.time.time()
+    monkeypatch.setattr(main.time, "time", lambda: now + 3500)
+    assert explain(web, **here).status_code == 429 and len(web.models) == 10
+    assert explain(web, **{"x-forwarded-for": "8.8.8.8"}).status_code == 200
+    web.headers.update(here)
+    assert suggest(web, run["id"]).status_code == 429
+    # The refused clicks a moment ago do not keep the visitor out for longer.
+    monkeypatch.setattr(main.time, "time", lambda: now + 3601)
+    monkeypatch.setattr(main, "RUNS_PER_HOUR", 1)
+    assert suggest(web, run["id"]).status_code == 200
+
+
+def test_one_home_network_is_one_visitor(web, monkeypatch):
+    monkeypatch.setattr(main, "REUSE_SECONDS", 0)  # Every click is a new run.
+    # One IPv6 home owns millions of addresses that share their first half.
+    for last in range(10):
+        explain(web, **{"x-forwarded-for": f"2001:db8:1:2::{last}"})
+    assert explain(web, **{"x-forwarded-for": "2001:db8:1:2:ffff::1"}).status_code == 429
+
+
+def test_addresses_of_visitors_are_not_saved(web):
+    explain(web, **{"x-forwarded-for": "9.9.9.9"})
+    with db.engine.connect() as connection:
+        saved = connection.execute(db.visits.select()).mappings().all()
+    assert len(saved) == 1 and "9.9.9.9" not in str(saved)
+    # There are few enough addresses to try them all, so a hash without a key hides nothing.
+    assert saved[0]["visitor"] != hashlib.sha256(b"9.9.9.9").hexdigest()
+
+
+def test_the_site_stops_at_its_daily_cost(web, run, monkeypatch):
+    # Never finished. One more run could pass the limit, so tomorrow is the honest answer.
+    db.add_step(run["id"], kind="llm", name="m", cost_usd=main.DAILY_COST_USD - 0.01)
+    answer = explain(web)
+    assert answer.status_code == 429 and "daily limit" in answer.json()["detail"]
+    assert web.models == []
+    later = main.time.time() + 86401
+    monkeypatch.setattr(main.time, "time", lambda: later)
+    assert explain(web).status_code == 200
+
+
+def test_runs_that_just_started_count_towards_the_daily_limit(web, run, monkeypatch):
+    """Otherwise many starts at one moment all pass, because none has cost anything yet."""
+    monkeypatch.setattr(main, "REUSE_SECONDS", 0)  # Every click is a new run.
+    db.add_step(run["id"], kind="llm", name="m", cost_usd=main.DAILY_COST_USD - 0.03)
+    assert explain(web, **{"x-forwarded-for": "1.1.1.1"}).status_code == 200
+    answer = explain(web, **{"x-forwarded-for": "2.2.2.2"})
+    assert answer.status_code == 429 and "few minutes" in answer.json()["detail"]
+    assert len(web.models) == 1 and db.visits_since(0) == 1  # The refused one is forgotten.
+
+
+def test_a_saved_suggestion_is_free(web, monkeypatch):
+    parent = explain(web).json()["id"]
+    first = suggest(web, parent).json()
+    assert first["result"]["next_steps"] == ["Try it"] and first["mode"] == "suggest"
+    monkeypatch.setattr(main, "RUNS_PER_HOUR", 0)
+    assert suggest(web, parent).json() == first and len(web.models) == 2
+
+
+def test_the_same_issue_is_not_explained_twice_in_a_day(web, monkeypatch):
+    first = explain(web).json()
+    monkeypatch.setattr(main, "RUNS_PER_HOUR", 0)  # A saved explanation is free.
+    assert explain(web, LINK.replace("own/repo", "Own/REPO")).json() == first
+    assert len(web.models) == 1 and len(web.asked) == 2  # The bot check still runs.
+
+
+def test_an_explanation_older_than_a_day_is_made_again(web, monkeypatch):
+    first = explain(web).json()
+    later = main.time.time() + 86401
+    monkeypatch.setattr(main.time, "time", lambda: later)
+    assert explain(web).json()["id"] != first["id"] and len(web.models) == 2
+
+
+def test_only_a_finished_explanation_of_the_same_issue_and_prompt_is_used_again(
+    web, github, monkeypatch
+):
+    web.replies = [READ, "Bye"]
+    assert explain(web).json()["status"] == "stopped"
+    web.replies = [READ, [explanation()]]
+    first = explain(web).json()
+    assert first["status"] == "done" and len(web.models) == 2
+    suggest(web, first["id"])  # A suggestion for the same issue is no explanation.
+    assert explain(web).json() == first and len(web.models) == 3
+    web.replies = [[("get_issue", {"number": 2})], [explanation()]]
+    assert explain(web, LINK[:-1] + "2").json()["issue_number"] == 2 and len(web.models) == 4
+    web.replies = [READ, [explanation()]]
+    monkeypatch.setattr(main.agent, "EXPLAIN_VERSION", "newer")
+    assert explain(web).json()["id"] != first["id"] and len(web.models) == 5
+
+
+def test_an_explanation_of_another_repo_is_not_used_again(web):
+    first = explain(web).json()
+    other = explain(web, LINK.replace(REPO, "other/repo")).json()
+    assert other["id"] != first["id"] and len(web.models) == 2
+
+
+def test_an_explanation_made_by_an_eval_is_not_shown_to_visitors(web):
+    """An eval may use another model, hide newer issues or switch the guards off."""
+    first = explain(web).json()
+    db.add_eval_result("b", "c", first["id"], {})
+    assert explain(web).json()["id"] != first["id"] and len(web.models) == 2
+
+
+def test_a_suggestion_needs_a_finished_explanation(web):
+    for _ in range(11):  # A refusal starts nothing, so it does not use up the hour.
+        assert suggest(web, "missing").status_code == 409
+    assert web.get("/api/runs/missing").status_code == 404 and web.models == []
+
+
+def test_an_odd_run_id_is_refused(web):
+    assert web.get("/api/runs/a%00b").status_code == 422
+    assert web.post("/api/runs/a%00b/suggestion", json={"token": "t"}).status_code == 422
+
+
+def test_half_a_character_does_not_break_the_page(web):
+    web.replies = [READ, [explanation(summary="Login \ud83d crashes.")]]
+    run = explain(web)
+    assert run.status_code == 200 and "crashes" in run.json()["result"]["summary"]
+
+
+def test_a_crash_shows_no_details(web, monkeypatch):
+    monkeypatch.setattr(main.agent, "explain", lambda *a: 1 / 0)
+    answer = explain(web)
+    assert answer.status_code == 500 and "zero" not in answer.text
+
+
+def test_the_page_is_locked_down(web):
+    page = web.get("/")
+    rules = page.headers["content-security-policy"]
+    nonce = re.search(r"script-src 'nonce-([\w-]+)'", rules)[1]
+    assert page.text.count(f'nonce="{nonce}"') == page.text.count("<script") + 1  # and the style
+    assert "default-src 'none'" in rules and "unsafe" not in rules
+    for rule in ("frame-ancestors", "base-uri", "form-action"):
+        assert f"{rule} 'none'" in rules
+    assert "site-key" in page.text and "__" not in page.text
+    assert nonce not in web.get("/").headers["content-security-policy"]
+
+
+@pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json"])
+def test_the_automatic_api_pages_are_off(web, path):
+    assert web.get(path).status_code == 404
+
+
+def test_the_page_can_load_its_font_and_nothing_else(web):
+    answer = web.get("/figtree-600.woff2")
+    assert answer.status_code == 200 and answer.headers["content-type"] == "font/woff2"
+    assert web.get("/figtree-700.woff2").status_code == 422
+    assert web.get("/LICENSES.txt").status_code == 404
+    assert "font-src 'self'" in web.get("/").headers["content-security-policy"]
+
+
+def test_the_page_never_turns_text_into_html():
+    page = (main.WEB / "index.html").read_text(encoding="utf-8")
+    for way in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
+        assert way not in page
+
+
+def test_a_missing_key_is_a_clear_refusal(web, monkeypatch):
+    monkeypatch.setattr(main, "connect", web.connect)
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("GITHUB_TOKEN", "x")
+    answer = explain(web)
+    assert answer.status_code == 503 and "GEMINI" not in answer.text
+
+
+def test_vercel_without_a_database_says_so(web, monkeypatch, caplog):
+    monkeypatch.delattr(db, "engine")
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setenv("DATABASE_URL", "")
+    assert web.get("/").status_code == 503 and "DATABASE_URL is missing" in caplog.text
+
+
+def test_strangers_cannot_fake_log_lines(monkeypatch, capsys):
+    root, agno = logging.getLogger(), logging.getLogger("agno")
+    monkeypatch.setattr(root, "handlers", [])
+    monkeypatch.setattr(agno, "handlers", [logging.StreamHandler()])
+    monkeypatch.setattr(agno, "propagate", False)
+    main.start_logging()
+    agno.warning("bad tool\n2026-12-24 FAKE \x1b[31mLINE")
+    assert capsys.readouterr().err.count("\n") == 1
