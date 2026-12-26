@@ -84,3 +84,36 @@ def test_reply_without_token_counts_is_still_recorded(client, monkeypatch):
     saved = db.get_run(agent.explain(REPO, 1, model, client)["id"])
     assert saved["stop_reason"] == "no_result" and saved["llm_calls"] == 1
     assert saved["cost_usd"] > 2048 / 1_000_000  # Unknown, so its highest cost is saved.
+
+
+def test_an_empty_first_search_can_be_followed_by_a_better_one(github, client):
+    found, github.found = github.found, []
+
+    def play(turn):
+        if turn == 3:
+            github.found = found
+        searches = [("search_issues", {"query": "sign"})], [("search_issues", {"query": "login"})]
+        replies = [[("get_issue", {"number": 1})], *searches, [explanation(related=[2])]]
+        return replies[turn - 1]
+
+    run = agent.explain(REPO, 1, scripted_model(play), client)
+    empty, better = [s["result"] for s in db.get_steps(run["id"]) if s["name"] == "search_issues"]
+    assert "#2" not in empty and "#2" in better
+    assert run["status"] == "done" and run["result"]["related"] == [2]
+
+
+def test_what_was_read_before_github_failed_is_still_explained(github, client):
+    def play(turn):
+        github.down = turn == 2
+        replies = [
+            [("get_issue", {"number": 1})],
+            [("search_issues", {"query": "login"}), ("read_file", {"path": "README.md"})],
+            [explanation(related=[2])],  # Never seen, because the search failed.
+            [explanation()],
+        ]
+        return replies[turn - 1]
+
+    run = agent.explain(REPO, 1, scripted_model(play), client)
+    steps = [step for step in db.get_steps(run["id"]) if step["kind"] == "tool"]
+    assert [bool(step["is_error"]) for step in steps] == [False, True, True, True, False]
+    assert run["status"] == "done" and run["result"]["related"] == []

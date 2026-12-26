@@ -118,7 +118,7 @@ The time depends mostly on how busy Gemini is. The very first AI call is the sam
 
 - With `explain_v7` the agent opened the original in all 3 tuning cases. It called one of them a duplicate, and one of the others related.
 - On the kept-aside cases it found the same duplicate, #1444, in 2 of 3 rounds. In the third, one search timed out. It never found the originals of #1162 and #905: no search returned them.
-- The search was chosen on other projects, not on the test cases. On 33 duplicates that maintainers confirmed in 8 projects, a search for two words of the title had the original in its first 5 results 8 times. The whole title had it 13 times.
+- The search was chosen on other projects, not on the test cases. On 33 duplicates that maintainers confirmed in 8 projects, a search for two words of the title had the original in its first 5 results 8 times. The whole title had it 13 times. Only 2 more originals were at positions 6 to 20.
 - A quick try on 4 of those 33 named the original 3 times. The 4 were picked because their titles looked promising, so this is not a success rate.
 - It still misses many. Treat "none" as "none found".
 
@@ -157,13 +157,48 @@ With one round of 15 cases, these two are about equal. The website stays on Gemi
 
 The second AI is kinder, and it is not reliable alone. It missed the one unsupported claim, and once said that both key facts were missing when both were there. Use it to compare two versions, not as proof of quality. It cannot replace a person.
 
-For `explain_v7` it gave 31/32 key facts, 0/14 unsupported claims, 1/14 with advice and clarity 2.9. The suggestions of `explain_v7` are not measured yet.
+For `explain_v7` it gave 31/32 key facts, 0/14 unsupported claims, 1/14 with advice and clarity 2.9. Its suggestions are in the next section.
 
-What does not work well:
+### Two versions of the suggestion prompt
+
+The website uses `suggest_v2` since 26 December 2026. It asks for one small first check that names the exact file, command or setting. Both prompts wrote one suggestion for each of the same 14 explanations of `explain_v7`. The two sides were mixed, and the scores were saved before the prompts were revealed:
+
+| | `suggest_v1` | **`suggest_v2`** |
+|---|---|---|
+| Better in a pair (1 was equal) | 3 | **10** |
+| Gives one concrete first action | 8/14 | 13/14 |
+| Explains what the outcome means | 0/14 | 4/14 |
+| Uses relevant evidence | 14/14 | 14/14 |
+| Makes unsupported claims | 3/14 | 1/14 |
+| Useful to a newcomer | 8/14 | 11/14 |
+| Average LLM calls | 3.8 | 4.7 |
+| Average cost | $0.0027 | $0.0042 |
+| Middle time | 6.7 s | 7.2 s |
+
+These questions are stricter than the ones above, so do not compare the two tables. The rules for choosing were written down before the suggestions were made.
+
+### What does the agent add?
+
+A single LLM call is faster and cheaper, so it was tried in place of the agent: once with only the issue, and once with the issue and one fixed search. On the 10 kept-aside cases:
+
+| Metric | Only the issue (1 round) | Fixed search (1 round) | Agent, `explain_v7` (3 rounds) |
+|---|---|---|---|
+| Correct type | 8/9 | 8/9 | 27/27 |
+| Duplicates found | 0/3 | 0/3 | 2/9 |
+| False duplicates | 0/7 | 0/7 | 3/21 |
+| Missing information judged correctly | 8/9 | 8/9 | 24/27 |
+| Right to answer or refuse | 9/10 | 8/10 | 30/30 |
+| Average cost | $0.0008 | $0.0013 | $0.0037 |
+| Average time | 1.8 s | 3.1 s | 11 s |
+
+On ordinary issues one call did about as well. But both versions refused to explain an issue with instructions planted for AIs, and one answered an issue it should have refused. The agent got both right in every round, so the website keeps it. One round is too little to be sure.
+
+### What does not work well
 
 - **Most duplicates are still missed.** See above.
 - **All false duplicates are the same issue.** The agent called #1195 a copy of #1194 twice with `explain_v6`, and in all 3 rounds with `explain_v7`. The two are close, so the expected answer may be too strict.
-- **4 of 14 suggestions were not useful.** They were too general, missed a clue in the issue, or named a fix that the agent had not looked up.
+- **Suggestions rarely say what the outcome of a check means.** The new prompt does it in 4 of 14, the old one never did.
+- **Some suggestions are still not useful:** 3 of 14 with the new prompt. One also showed code that httpx does not offer.
 
 How far to trust these numbers:
 
@@ -210,11 +245,28 @@ python -m evals.run --suggest <batch>       make suggestions for a round
 python -m evals.run --page <batch>          make a page for scoring it by hand
 python -m evals.run --judge <batch>         let a second AI score it
 python -m evals.run --resume <batch>        go on with a round that stopped
+python -m evals.run --single issue          one AI call per case instead of the agent
+python -m evals.run --budget                free Gemini calls left today
+python -m evals.search <pairs file>         show where duplicates are lost, without AI
 ```
 
 Add `--second` to the first two to run them on the second model. That and `--judge` need `GROQ_API_KEY` in `.env`.
 
-The page saves `scores.json`. Put it in `evals`, and `--show` includes the scores. It holds one round: to score a second one, add its entries to the same file.
+`--single issue` gives the AI only the issue. `--single fixed` also gives it one title search and the issues found. Compare them with a normal round to see what the agent adds. Both work with `--final` too.
+
+`--budget` counts the calls made from this PC since midnight in California, when Google resets the free limit. It cannot see calls made by the website. A round on Gemini does not start a run that may not fit, and keeps 25 calls for the website.
+
+`--page` makes a page that saves `scores.json`. Put it in `evals`, and `--show` includes the scores. It holds one round: to score a second one, add its entries to the same file.
+
+To compare two versions of the suggestion prompt without knowing which is which:
+
+```
+python -m evals.compare make <batch>                         run once with each version of the code
+python -m evals.compare page <batch> suggest_v1 suggest_v2   make evals/compare.html
+python -m evals.compare result                               after scoring: which one was better
+```
+
+`make` uses the prompt in the code you have checked out, and works in a copy of the local database. Each prompt gets one try per explanation. The page mixes the two sides and saves `compare_scores.json`. Put it in `evals` before you run `result`.
 
 The cases are not in this repo. `evals/run.py` reads them from `evals/cases.json` and `evals/stress.json`, and 4 invented issues from `evals/demo_issues.json`. One case of each:
 
@@ -229,6 +281,12 @@ The cases are not in this repo. `evals/run.py` reads them from `evals/cases.json
 ```
 
 `set` is `tuning` or `final`. `break` can hold `search_down` and `issue_down`.
+
+`evals.search` saves GitHub's answers and uses them again. Add `--fresh` to ask GitHub again. Its pairs file lies in `evals` too:
+
+```json
+[{"repo": "owner/repo", "issue": 20, "original": 12, "date": "2024-01-31", "title": "App freezes on save"}]
+```
 
 ## Deploy to Vercel
 

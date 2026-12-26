@@ -4,6 +4,7 @@ from conftest import REPO, file_json, issue_json
 
 from app.github import (
     GitHubError,
+    describe,
     get_issue,
     make_client,
     parse_issue_link,
@@ -37,7 +38,7 @@ def test_refuses_other_links(link):
 
 def test_issue_text_is_shortened_and_hides_the_answer(github, client):
     github.issues[1] = issue_json(1, body="x" * 7000)
-    text = get_issue(client, REPO, 1)
+    text = describe(get_issue(client, REPO, 1))
     assert "Crash on login" in text and "2024-01-02" in text
     assert text.count("x") == 6000
     assert "SECRET" not in text and "99" not in text
@@ -45,7 +46,7 @@ def test_issue_text_is_shortened_and_hides_the_answer(github, client):
 
 def test_issue_without_text(github, client):
     github.issues[1] = issue_json(1, body=None)
-    assert "(no description)" in get_issue(client, REPO, 1)
+    assert "(no description)" in describe(get_issue(client, REPO, 1))
 
 
 def test_missing_issue_gives_a_plain_message(client):
@@ -166,10 +167,12 @@ def test_real_client_refuses_to_write():
 
 
 def test_the_llm_is_told_when_something_was_cut(github, client):
-    assert "[Cut" not in get_issue(client, REPO, 1) + read_file(client, REPO, "README.md")
+    assert "[Cut" not in describe(get_issue(client, REPO, 1)) + read_file(client, REPO, "README.md")
     github.issues[1] = issue_json(1, body="y" * 6001)
     github.files["big"] = [{"name": f"f{n}", "type": "file"} for n in range(101)]
-    assert "[Cut" in get_issue(client, REPO, 1) and "[Cut" in read_file(client, REPO, "big")
+    assert "[Cut" in describe(get_issue(client, REPO, 1)) and "[Cut" in read_file(
+        client, REPO, "big"
+    )
 
 
 def test_path_below_a_file_does_not_return_that_file(client):

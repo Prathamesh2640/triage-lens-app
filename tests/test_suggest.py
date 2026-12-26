@@ -78,7 +78,7 @@ def test_the_llm_gets_the_issue_and_the_explanation_without_new_requests(parent,
     real = model.invoke
     model.invoke = lambda *a, **k: seen.extend(k["messages"]) or real(*a, **k)
     run = agent.suggest(parent["id"], model, client)
-    assert run["status"] == "done" and run["prompt_version"] == "suggest_v1"
+    assert run["status"] == "done" and run["prompt_version"] == agent.SUGGEST_VERSION
     assert "It crashes." in seen[1].content and "Login crashes." in seen[1].content
     assert len(github.requests) == before
 
@@ -203,3 +203,10 @@ def test_trace_works(parent, client, monkeypatch, capsys):
 def test_wrong_run_id_is_a_clear_message(terminal):
     with pytest.raises(SystemExit, match="No finished explanation"):
         terminal("suggest", "nope")
+
+
+def test_a_refused_source_can_be_corrected_in_the_same_run(parent, client):
+    replies = [suggestion(sources=["#1", "docs/never-read.md"])], [suggestion()]
+    run = agent.suggest(parent["id"], script(*replies), client)
+    assert run["status"] == "done" and run["result"]["sources"] == ["#1"]
+    assert run["llm_calls"] == 2 and db.get_suggestion(parent["id"])["id"] == run["id"]

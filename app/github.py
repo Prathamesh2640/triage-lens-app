@@ -15,6 +15,8 @@ MAX_RESULTS = 5
 MAX_NAMES = 100
 FOLDER_NOTE = "This is a folder. Names inside:"
 MISSING_NOTE = "This file does not exist. Names in"
+# Not "completed": GitHub says that about every issue closed before it had reasons.
+CLOSED_AS = ("not_planned", "duplicate")
 ISSUE_LINK = re.compile(
     r"(?i:(?:https?://)?(?:www\.)?github\.com)/([\w-]+/[\w.-]+)/issues/([1-9]\d{0,8})/?(?:[?#].*)?"
 )
@@ -92,7 +94,7 @@ def _cut(text: str, limit: int) -> str:
     return text if len(text) <= limit else _shorten(text, limit) + note
 
 
-def get_issue(client: httpx.Client, repo: str, number: int, before: str | None = None) -> str:
+def get_issue(client: httpx.Client, repo: str, number: int, before: str | None = None) -> dict:
     """Evals pass before (YYYY-MM-DD) to hide issues that did not exist yet."""
     response = _get(client, f"/repos/{repo}/issues/{number}")
     if response.status_code in (404, 410):
@@ -101,6 +103,17 @@ def get_issue(client: httpx.Client, repo: str, number: int, before: str | None =
     issue = response.json()
     if before and issue["created_at"][:10] >= before:
         raise GitHubError(f"Issue #{number} does not exist in this repo.")
+    return issue
+
+
+def closed_as(issue: dict) -> str | None:
+    """Why it was closed, for the page. Never for the LLM: it gives away the answer in evals."""
+    reason = issue.get("state_reason")
+    return reason if issue["state"] == "closed" and reason in CLOSED_AS else None
+
+
+def describe(issue: dict) -> str:
+    """What the LLM reads."""
     # Labels, comments and the closing reason are left out: they give away the answer in evals.
     kind = "Pull request" if "pull_request" in issue else "Issue"
     body = _cut(issue["body"] or "(no description)", MAX_BODY)
@@ -117,14 +130,10 @@ def clean_query(query: str) -> str:
     return " ".join(plain.split())
 
 
-def search_issues(
-    client: httpx.Client,
-    repo: str,
-    query: str,
-    exclude: int,
-    before: str | None = None,
-    excerpt: int = 200,
-) -> str:
+def find_issues(
+    client: httpx.Client, repo: str, query: str, exclude: int, before: str | None = None
+) -> tuple[list[dict], bool]:
+    """Up to 20 issues of this repo in GitHub's order, and whether GitHub finished the search."""
     words = clean_query(query)
     if not words:
         raise GitHubError("Search needs plain words.")
@@ -144,7 +153,19 @@ def search_issues(
         and item["repository_url"].lower().endswith(home)
         and not (before and item["created_at"][:10] >= before)
     ]
-    if answer.get("incomplete_results") and not found:
+    return found, not answer.get("incomplete_results")
+
+
+def search_issues(
+    client: httpx.Client,
+    repo: str,
+    query: str,
+    exclude: int,
+    before: str | None = None,
+    excerpt: int = 200,
+) -> str:
+    found, finished = find_issues(client, repo, query, exclude, before)
+    if not finished and not found:
         raise GitHubError("GitHub's search did not finish. Do not retry this call.")
     lines = []
     for item in found[:MAX_RESULTS]:

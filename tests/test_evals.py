@@ -80,7 +80,15 @@ def test_bad_calls_are_counted_but_outages_are_not(github, client):
 
 def test_report_uses_the_right_denominators():
     base = score(CASE, {"id": "r", "status": "stopped", "result": None, "issue_number": 1}, [])
-    base |= {"calls": 4, "good_calls": 3, "repeats": 1, "cost": 0.01, "tokens": 10, "ms": 1000}
+    base |= {
+        "calls": 4,
+        "llm_calls": 5,
+        "good_calls": 3,
+        "repeats": 1,
+        "cost": 0.01,
+        "tokens": 10,
+        "ms": 1000,
+    }
     good = {"status": "done", "type_ok": True, "duplicate_ok": True, "missing_ok": True}
     good |= {"answer_ok": True, "rules": []}
     rows = [

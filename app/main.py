@@ -153,9 +153,18 @@ def view(run_id: str) -> dict:
         )
     kept = {key: run[key] for key in ("id", "mode", "repo", "issue_number", "status")}
     result = run["result"] if run["status"] == "done" else None
+    known = agent.titles(run) if result else {}
     if result and run["mode"] == "explain":
         # GitHub's own line, after our mark and the title. The text below it is a stranger's.
         kept["closed"] = agent.issue_text(run).split("\n")[2] == "State: closed"
+        named = [*result["related"], result["duplicate_of"]]
+    else:
+        named = [source.removeprefix("#") for source in (result or {}).get("sources", [])]
+        if result:  # A suggestion may name what the explanation before it had read.
+            known = agent.titles({"id": run["parent_run_id"]}) | known
+    if run["mode"] == "explain":
+        kept |= {"title": known.get(str(run["issue_number"])), "made_at": run["created_at"]}
+    kept["titles"] = {str(n): known[str(n)] for n in named if str(n) in known}
     return kept | {"result": result, "message": _message(run)}
 
 

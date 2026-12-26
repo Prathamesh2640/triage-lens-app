@@ -139,8 +139,10 @@ def make_tools(run: dict, client: httpx.Client) -> list[Function]:
             number: The issue number.
         """
         nonlocal title
-        text = github.get_issue(client, repo, number, None if number == target else before)
+        issue = github.get_issue(client, repo, number, None if number == target else before)
+        text = github.describe(issue)
         if number == target:
+            run["closed_as"] = None if before else github.closed_as(issue)
             title = text.partition("\n")[0].partition(": ")[2]
         return untrusted(text)
 
@@ -228,6 +230,8 @@ def make_tools(run: dict, client: httpx.Client) -> list[Function]:
             "duplicate_of": duplicate_of,
             "related": others,
         }
+        if reason := run.get("closed_as"):
+            result["closed_as"] = reason
         end_run(run, "done", result=_without_unknown_links(result, reads))
         return "Saved."
 

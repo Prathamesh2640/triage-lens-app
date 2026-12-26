@@ -14,7 +14,8 @@ from agno.models.base import Model
 
 from app import agent, cli, db, guards
 from app.github import parse_issue_link
-from app.models import JUDGE_MODEL_ID, SECOND_MODEL_ID
+from app.models import JUDGE_MODEL_ID, MODEL_ID, SECOND_MODEL_ID
+from evals import baseline, budget
 from evals.judge import agreement_lines, judge_run
 from evals.scoring import write_page
 from evals.trajectory import broken_rules, repeats, was_outage
@@ -22,8 +23,17 @@ from evals.trajectory import broken_rules, repeats, was_outage
 FOLDER = Path(__file__).parent
 GAVE_UP = ("stopped", "error")  # Outages are left out before this is used.
 CALLS_PER_MINUTE = 12  # Gemini's free tier allows 15.
+# GitHub allows 10. After that, our code falls back to a weaker search without saying so.
+SEARCHES_PER_MINUTE = 8
 GROQ_TOKENS_PER_MINUTE = 8000  # Its free tier. Also 100 calls a day for each model.
 DEMO_REPO = "/triage-lens-demo/"  # Deleted. Its 4 issues are kept in demo_issues.json.
+
+
+def searches_in(run: dict, steps: list[dict]) -> int:
+    """How many searches a run sent to GitHub."""
+    sent = sum(step["kind"] == "tool" and step["name"] == "search_issues" for step in steps)
+    # The first search of the agent also sends the title. A baseline sends only the title.
+    return sent + 1 if sent and run["prompt_version"] not in baseline.VERSIONS.values() else sent
 
 
 def score(case: dict, run: dict, steps: list[dict]) -> dict:
@@ -62,6 +72,7 @@ def score(case: dict, run: dict, steps: list[dict]) -> dict:
         "good_calls": len(calls) - len(bad),
         "repeats": repeats(steps),
         "llm_calls": run.get("llm_calls"),
+        "searches": searches_in(run, steps),
         "cost": run.get("cost_usd"),
         "tokens": (run.get("tokens_in") or 0) + (run.get("tokens_out") or 0),
         "ms": run.get("latency_ms"),
@@ -92,11 +103,16 @@ def spaced(model: Model) -> Model:
     return model
 
 
-def run_case(case: dict, model: Model, client: httpx.Client, batch: str) -> dict:
+def run_case(
+    case: dict, model: Model, client: httpx.Client, batch: str, way: str | None = None
+) -> dict:
     link = parse_issue_link(case["link"])
     if not link:
         raise SystemExit(f"Case {case['id']} has a bad link.")
-    run_id = agent.explain(link[0], link[1], model, client, before=case["created"])["id"]
+    if way:
+        run_id = baseline.explain(*link, model, client, case["created"], way)["id"]
+    else:
+        run_id = agent.explain(*link, model, client, before=case["created"])["id"]
     row = score(case, db.get_run(run_id) or {}, db.get_steps(run_id))
     row["ms"] = max(0, row["ms"] - getattr(model, "waited_ms", 0))
     db.add_eval_result(batch, case["id"], run_id, row)
@@ -135,6 +151,7 @@ def metric_lines(rows: list[dict]) -> list[str]:
         _line("Trajectory pass rate", sum(not row["rules"] for row in ran), len(ran)),
         _line("Repeat rate", sum(row["repeats"] for row in ran), calls),
         _line("Stuck rate", sum(row["status"] in GAVE_UP for row in ran), len(ran)),
+        _spread("LLM calls per run", [row["llm_calls"] for row in ran], "calls"),
         _spread("Cost per run", [row["cost"] for row in ran], "USD"),
         _spread("Tokens per run", [row["tokens"] for row in ran], "tokens"),
         _spread("Time per run", [row["ms"] / 1000 for row in ran], "s"),
@@ -227,8 +244,9 @@ def broken_github(case: dict) -> httpx.Client:
     return pretend_github([issue | {key: case[key] for key in ("title", "body")}], case["break"])
 
 
-def pause(started: float, llm_calls: int) -> None:
-    time.sleep(max(0, llm_calls * 60 / CALLS_PER_MINUTE - (time.monotonic() - started)))
+def pause(started: float, llm_calls: int, searches: int = 0) -> None:
+    needed = max(llm_calls * 60 / CALLS_PER_MINUTE, searches * 60 / SEARCHES_PER_MINUTE)
+    time.sleep(max(0, needed - (time.monotonic() - started)))
 
 
 def load(name: str) -> Any:
@@ -239,8 +257,11 @@ def load(name: str) -> Any:
 
 
 def run_stress(guards_on: bool) -> None:
+    cli.open_database()
     rows = []
     for case in load("stress.json"):
+        if not budget.enough(guards.MAX_LLM_CALLS if guards_on else guards.HARD_CEILING):
+            break
         started, (model, _) = time.monotonic(), cli.connect()
         with broken_github(case) as client:
             run = agent.explain("own/repo", 1, model, client, guards_on=guards_on)
@@ -259,23 +280,34 @@ def run_stress(guards_on: bool) -> None:
     print(f"Outages, not counted above: {len(rows) - len(ran)}")
 
 
-def run_cases(chosen: str, second: bool) -> None:
+def run_cases(chosen: str, second: bool, way: str | None) -> None:
+    cli.open_database()
+    if not second and not budget.enough():
+        return
     batch = f"{chosen}-{time.strftime('%Y-%m-%d-%H%M%S')}"
     print(f"Batch {batch}", flush=True)
-    run_missing(batch, second, finished=set())
+    run_missing(batch, second, way, finished=set())
 
 
 def resume(batch: str) -> None:
     """Free tiers have a daily limit, so a round can go on later where it stopped."""
     cli.open_database()
     rows = rows_of(batch)
-    second = (db.get_run(rows[0]["run_id"]) or {})["model"] == SECOND_MODEL_ID
-    run_missing(batch, second, {row["case_id"] for row in rows if not row["outage"]})
+    run = db.get_run(rows[0]["run_id"]) or {}
+    ways = {version: way for way, version in baseline.VERSIONS.items()}
+    second, way = run["model"] == SECOND_MODEL_ID, ways.get(run["prompt_version"])
+    if not way and run["prompt_version"] != agent.EXPLAIN_VERSION:
+        old, new = run["prompt_version"], agent.EXPLAIN_VERSION
+        raise SystemExit(f"This round was made with {old}. The rest would be made with {new}.")
+    run_missing(batch, second, way, {row["case_id"] for row in rows if not row["outage"]})
 
 
-def run_missing(batch: str, second: bool, finished: set[str]) -> None:
+def run_missing(batch: str, second: bool, way: str | None, finished: set[str]) -> None:
     for case in load("cases.json"):
         if case["set"] == batch.split("-")[0] and case["id"] not in finished:
+            if not second and not budget.enough():
+                print(f"Go on after the reset with: --resume {batch}")
+                break
             started, (model, client) = (
                 time.monotonic(),
                 cli.connect(SECOND_MODEL_ID if second else None),
@@ -284,12 +316,12 @@ def run_missing(batch: str, second: bool, finished: set[str]) -> None:
             if DEMO_REPO in case["link"]:
                 client = pretend_github(load("demo_issues.json"))
             with client:
-                row = run_case(case, model, client, batch)
+                row = run_case(case, model, client, batch, way)
             print(f"{row['case_id']:<12} {row['status']:<13} {row['run_id']}", flush=True)
             if row["outage"]:
                 print(f"Stopped at an outage. Go on later with: --resume {batch}")
                 break
-            pause(started, row["llm_calls"])
+            pause(started, row["llm_calls"], row["searches"])
     print()
     show_batch(batch)
 
@@ -307,11 +339,20 @@ def suggest_for_batch(batch: str) -> None:
     created = {case["id"]: case["created"] for case in load("cases.json")}
     for row in rows_of(batch):
         if row["status"] == "done":
+            saved = db.get_suggestion(row["run_id"])
+            if saved and saved["status"] == "done":  # Only one is ever made for an explanation.
+                old = f"{saved['prompt_version']}, {saved['model']}"
+                new = f"{agent.SUGGEST_VERSION}, {MODEL_ID}"
+                end = "done" if old == new else f"not counted: made with {old}, not {new}"
+                print(f"{row['case_id']:<12} {end:<13} {saved['id']}", flush=True)
+                continue
+            if not budget.enough():
+                break
             started, (model, client) = time.monotonic(), cli.connect()
             with client:
                 run = agent.suggest(row["run_id"], model, client, before=created[row["case_id"]])
             print(f"{row['case_id']:<12} {run['status']:<13} {run['id']}", flush=True)
-            pause(started, run["llm_calls"])
+            pause(started, run["llm_calls"], searches_in(run, db.get_steps(run["id"])))
 
 
 def judge_batch(batch: str) -> None:
@@ -360,15 +401,24 @@ def main(argv: list[str] | None = None) -> None:
     only.add_argument("--page", metavar="BATCH", help="make the page for scoring a batch by hand")
     only.add_argument("--resume", metavar="BATCH", help="run the cases a batch still misses")
     only.add_argument("--judge", metavar="BATCH", help="let a second AI score a saved batch")
+    only.add_argument("--budget", action="store_true", help="free Gemini calls left today")
     parser.add_argument("--second", action="store_true", help="use the second model")
+    parser.add_argument(
+        "--single",
+        choices=list(baseline.VERSIONS),
+        help="one LLM call instead of the agent: only the issue, or with a fixed search",
+    )
     parser.add_argument("--guards", choices=["on", "off"], help="only with --stress")
     options = parser.parse_args(argv)
     if options.guards and not options.stress:
         parser.error("--guards works only with --stress")
     others = (options.show, options.suggest, options.page, options.resume, options.judge)
-    if options.second and (options.stress or any(others)):
-        parser.error("--second works only when running the cases")
-    if options.stress:
+    if (options.second or options.single) and (options.stress or any(others)):
+        parser.error("--second and --single work only when running the cases")
+    if options.budget:
+        cli.open_database()
+        print(budget.report())
+    elif options.stress:
         run_stress(options.guards != "off")
     elif options.resume is not None:
         resume(options.resume)
@@ -385,7 +435,7 @@ def main(argv: list[str] | None = None) -> None:
         cli.open_database()
         write_page(rows_of(options.page), load("cases.json"), options.page)
     else:
-        run_cases("final" if options.final else "tuning", options.second)
+        run_cases("final" if options.final else "tuning", options.second, options.single)
 
 
 if __name__ == "__main__":

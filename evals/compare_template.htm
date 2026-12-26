@@ -1,0 +1,42 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Which suggestion is better?</title>
+<style>
+:root{color-scheme:light dark}
+body{font:16px/1.55 system-ui;max-width:64rem;margin:0 auto;padding:1.5rem 1rem 7rem}
+article{border-top:1px solid #8886;padding:1.5rem 0}
+h2{font-size:1.1rem;margin:0 0 .5rem}h3{font-size:1rem;margin:0 0 .3rem}
+.sides{display:grid;grid-template-columns:1fr 1fr;gap:1rem}
+.sides>section{border:1px solid #8886;border-radius:6px;padding:.8rem;min-width:0}
+@media(max-width:44rem){.sides{grid-template-columns:1fr}}
+dl{margin:.5rem 0}dt{font-weight:600;margin-top:.5rem}dd,pre{margin:0;overflow-wrap:anywhere;white-space:pre-wrap}
+fieldset{border:0;border-top:1px solid #8886;margin:.4rem 0 0;padding:.4rem 0}
+label{display:inline-block;margin:.25rem 1rem .25rem 0;cursor:pointer}
+input{width:1.1rem;height:1.1rem;vertical-align:-.2rem}
+footer{position:fixed;inset:auto 0 0;background:Canvas;border-top:1px solid #8886;padding:.8rem 1rem;text-align:center}
+button{font:inherit;padding:.5rem 1.2rem;margin-left:1rem;cursor:pointer}
+</style>
+<h1>Which suggestion is better?</h1>
+<p>Read the issue, then both suggestions. The sides are mixed, so A is not always the same version. Your answers are saved in this browser as you go. At the end, press <b>Download scores</b> and move <code>compare_scores.json</code> into the <code>evals</code> folder.</p>
+<main></main><footer><span id="left" role="status"></span><button>Download scores</button></footer>
+<script>
+const QUESTIONS=__QUESTIONS__, DATA=__DATA__, KEY="compare-__ID__", saved=JSON.parse(localStorage.getItem(KEY)||"{}");
+const el=(t,p={},...k)=>{const n=Object.assign(document.createElement(t),p);n.append(...k);return n};
+const list=v=>v&&v.length?v.map((x,i)=>(i+1)+". "+x).join("\n"):"none";
+const dl=o=>el("dl",{},...Object.entries(o).flatMap(([k,v])=>[el("dt",{textContent:k}),el("dd",{textContent:v})]));
+let need=[];
+function save(){localStorage.setItem(KEY,JSON.stringify(saved));const n=need.filter(i=>!(i in saved)).length;left.textContent=n?n+" answers left":"All done"}
+function pick(id,title,opts){need.push(id);const f=el("fieldset",{},el("legend",{textContent:title}));
+ for(const [v,t] of opts){const i=el("input",{type:"radio",name:id,checked:saved[id]===v});i.onchange=()=>{saved[id]=v;save()};f.append(el("label",{},i," "+t))}return f}
+DATA.forEach((d,i)=>{
+ const side=s=>{const r=d[s];return el("section",{},el("h3",{textContent:"Suggestion "+s}),
+  r?dl({"Possible causes":list(r.possible_causes),"Next steps":list(r.next_steps),"Confidence":r.confidence,"Sources":r.sources.join(", ")||"none"}):el("p",{textContent:"It gave no suggestion."}),
+  ...Object.entries(QUESTIONS).map(([q,t])=>pick(d.case+":"+s+":"+q,t,[[true,"Yes"],[false,"No"]])))};
+ document.querySelector("main").append(el("article",{},el("h2",{},(i+1)+". ",el("a",{href:d.link,target:"_blank",rel:"noreferrer",textContent:d.case})),
+  el("p",{textContent:d.summary}),el("details",{},el("summary",{textContent:"The issue"}),el("pre",{textContent:d.issue})),
+  el("div",{className:"sides"},side("A"),side("B")),
+  pick(d.case+":better","Overall",[["A","A is better"],["B","B is better"],["equal","Both equal"],["neither","Neither useful"]])))});
+save();
+document.querySelector("button").onclick=()=>{const n=need.filter(i=>!(i in saved));if(n.length){left.textContent=n.length+" answers left. Jumping to the first.";document.getElementsByName(n[0])[0].focus();return}
+ const marks=(c,s)=>Object.fromEntries(Object.keys(QUESTIONS).map(q=>[q,saved[c+":"+s+":"+q]]));
+ const o={id:"__ID__",scored_by:"one person",pairs:Object.fromEntries(DATA.map(d=>[d.case,{A:marks(d.case,"A"),B:marks(d.case,"B"),better:saved[d.case+":better"]}]))};
+ el("a",{href:URL.createObjectURL(new Blob([JSON.stringify(o,null,1)],{type:"application/json"})),download:"compare_scores.json"}).click()};
+</script></html>

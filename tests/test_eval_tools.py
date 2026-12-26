@@ -87,6 +87,12 @@ def test_the_case_date_limits_every_read_tool(github, client):
     assert f"/repos/{REPO}/commits" in github.paths
 
 
+def test_evals_never_save_why_an_issue_was_closed(github, client):
+    github.issues[1] = issue_json(1, state_reason="duplicate")
+    row = scored(client, [READ], [SEARCH], [explanation()])
+    assert "closed_as" not in db.get_run(row["run_id"])["result"]
+
+
 def test_a_wrong_duplicate_is_not_a_found_duplicate(github, client):
     github.issues |= {
         n: issue_json(n, created_at="2023-01-01T00:00:00Z", title=f"T{n}") for n in (2, 3)
@@ -179,6 +185,57 @@ def test_a_round_can_be_run_scored_and_shown(folder, github, capsys):
     (folder / "scores.json").write_text(json.dumps(scores), encoding="utf-8")
     evals.main(["--show", batch])
     assert "Clarity (1 to 3)           3" in capsys.readouterr().out
+
+
+def test_saved_suggestions_need_no_key_and_old_ones_do_not_count(folder, monkeypatch, capsys):
+    evals.main([])
+    batch = capsys.readouterr().out.split()[1]
+    monkeypatch.setattr(evals, "MODEL_ID", "scripted")
+    evals.main(["--suggest", batch])
+    first = capsys.readouterr().out
+    assert "done" in first
+    monkeypatch.setattr(evals.cli, "connect", lambda *a: pytest.fail("Nothing is left to ask."))
+    evals.main(["--suggest", batch])
+    assert capsys.readouterr().out == first
+    old = agent.SUGGEST_VERSION
+    monkeypatch.setattr(agent, "SUGGEST_VERSION", "suggest_next")
+    evals.main(["--suggest", batch])
+    out = capsys.readouterr().out
+    assert "not counted" in out and old in out and "done" not in out
+
+
+def test_suggestions_of_another_model_do_not_count(folder, capsys):
+    evals.main([])
+    batch = capsys.readouterr().out.split()[1]
+    evals.main(["--suggest", batch])
+    capsys.readouterr()
+    evals.main(["--suggest", batch])  # Saved with the scripted model, and Gemini is asked for.
+    out = capsys.readouterr().out
+    assert "not counted" in out and "scripted" in out
+
+
+def test_a_round_is_not_continued_with_another_prompt(folder, monkeypatch, capsys):
+    evals.main([])
+    batch = capsys.readouterr().out.split()[1]
+    monkeypatch.setattr(agent, "EXPLAIN_VERSION", "explain_next")
+    with pytest.raises(SystemExit, match="explain_v7.*explain_next"):
+        evals.main(["--resume", batch])
+
+
+def test_the_report_shows_the_number_of_llm_calls(client):
+    row = scored(client, [READ], [SEARCH], [explanation()])
+    assert "LLM calls per run          average 3 calls" in evals.report([row])
+
+
+def test_a_round_leaves_room_in_the_search_limit(client, monkeypatch):
+    waited = []
+    monkeypatch.setattr(evals.time, "sleep", waited.append)
+    monkeypatch.setattr(evals.time, "monotonic", lambda: 100.0)
+    other = ("search_issues", {"query": "crash"})
+    row = scored(client, [READ], [SEARCH], [other], [explanation()])
+    assert row["searches"] == 3  # The first one also searches for the title.
+    evals.pause(100.0, 1, row["searches"])
+    assert waited == [3 * 60 / evals.SEARCHES_PER_MINUTE]
 
 
 @pytest.mark.parametrize(("guards", "expected"), [("on", True), ("off", False), (None, True)])

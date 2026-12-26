@@ -31,21 +31,25 @@ def open_database() -> None:
     db.connect(os.getenv("DATABASE_URL") or "sqlite:///local.db")
 
 
+def settings(*names: str) -> list[str]:
+    """The values of these settings in .env. Stops if one is missing, and names only its name."""
+    load_dotenv()
+    values = {name: os.getenv(name, "") for name in names}
+    missing = [name for name, value in values.items() if not value]
+    if missing:
+        raise SystemExit(f"Missing in .env: {', '.join(missing)}")
+    return list(values.values())
+
+
 def connect(other: str | None = None) -> tuple[Model, httpx.Client]:
     """Open the database, the LLM and GitHub, using the settings in .env.
 
     Evals can name another model, which then runs at Groq.
     """
-    load_dotenv()
-    llm_key = "GROQ_API_KEY" if other else "GEMINI_API_KEY"
-    keys = {name: os.getenv(name, "") for name in (llm_key, "GITHUB_TOKEN")}
-    missing = [name for name, value in keys.items() if not value]
-    if missing:
-        raise SystemExit(f"Missing in .env: {', '.join(missing)}")
+    key, token = settings("GROQ_API_KEY" if other else "GEMINI_API_KEY", "GITHUB_TOKEN")
     open_database()
-    key = keys[llm_key]
     model = build_groq_model(other, key) if other else build_model(key)
-    return model, make_client(keys["GITHUB_TOKEN"])
+    return model, make_client(token)
 
 
 def show(text: str = "") -> None:

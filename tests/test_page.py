@@ -1,0 +1,139 @@
+"""The functions of the page that build links and text to copy, run in Node as a browser would."""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+
+import pytest
+
+from app import main
+
+RUN = {
+    "id": "abcdefgh12345678",
+    "repo": "own/repo",
+    "issue_number": 1,
+    "title": "Crash on login",
+    "made_at": 1798266600,
+    "closed": True,
+    "titles": {"2": "Login fails", "3": "Old crash"},
+    "result": {
+        "type": "bug",
+        "summary": "Login crashes.",
+        "what_happens": "The app closes.",
+        "expected": None,
+        "affected_area": "Login",
+        "missing_info": ["App version", "Browser"],
+        "duplicate_of": 3,
+        "related": [2, 4],
+    },
+}
+IDEA = {
+    "id": "x",
+    "repo": "own/repo",
+    "status": "done",
+    "titles": {"2": "Login fails"},
+    "result": {
+        "possible_causes": ["A bug"],
+        "next_steps": ["Try it"],
+        "confidence": "medium",
+        "sources": ["#2", "docs/log in.md"],
+    },
+}
+GITHUB = "https://github.com/own/repo"
+
+
+def page(expression: str, **values):
+    """The value of an expression that uses the page's own functions."""
+    node = shutil.which("node")
+    if not node:
+        assert not os.getenv("CI"), "Without Node nothing below would be tested."
+        pytest.skip("Node is not installed")
+    text = (main.WEB / "index.html").read_text(encoding="utf-8")
+    start = text.index("// Links are built only from")
+    script = text[start : text.index("function suggestion(", start)]
+    names = "".join(f"const {name} = {json.dumps(value)};\n" for name, value in values.items())
+    script += f"{names}process.stdout.write(JSON.stringify({expression}))"
+    done = subprocess.run(
+        [node, "-"], check=False, input=script.encode(), capture_output=True, timeout=30
+    )
+    assert not done.returncode, done.stderr.decode()
+    return json.loads(done.stdout)
+
+
+@pytest.mark.parametrize(
+    ("path", "link"),
+    [
+        ("README.md", f"{GITHUB}/blob/HEAD/README.md"),
+        ("docs/log in.md", f"{GITHUB}/blob/HEAD/docs/log%20in.md"),
+        ("a#b?c%/ü.md", f"{GITHUB}/blob/HEAD/a%23b%3Fc%25/%C3%BC.md"),
+        ("../../other/repo", None),
+        ("docs/./x.md", None),
+        ("docs\\..\\x.md", None),
+        ("", None),
+        ("https://evil.example/x", f"{GITHUB}/blob/HEAD/https%3A/evil.example/x"),
+    ],
+)
+def test_a_file_link_never_leaves_the_repo(path, link):
+    assert page("fileUrl(run, path)", run=RUN, path=path) == link
+
+
+def test_a_name_shows_the_title_when_github_gave_one():
+    assert page("[2, 4, '2'].map(n => named(run, n))", run=RUN) == [
+        "#2 — Login fails",
+        "#4",
+        "#2 — Login fails",
+    ]
+    # An answer that was still open in the browser during a release has no titles.
+    assert page("named({repo: 'own/repo'}, 2)") == "#2"
+
+
+def test_the_copied_text_has_every_part():
+    text = page("markdown(run, null, 'https://site.example/#abc')", run=RUN)
+    assert text.startswith("# Crash on login\n")
+    for part in (
+        f"[own/repo #1]({GITHUB}/issues/1)",
+        "Login crashes.",
+        "The app closes.",
+        "The issue does not say",
+        "- App version\n- Browser",
+        f"[#3 — Old crash]({GITHUB}/issues/3)",
+        f"- [#2 — Login fails]({GITHUB}/issues/2)\n- [#4]({GITHUB}/issues/4)",
+        "https://site.example/#abc",
+        "Written by AI on December 26, 2026. ",
+    ):
+        assert part in text, part
+    assert "Suggestions" not in text and "null" not in text and "undefined" not in text
+
+
+def test_suggestions_are_copied_only_when_they_were_asked_for():
+    text = page("markdown(run, idea, 'https://site.example/#abc')", run=RUN, idea=IDEA)
+    assert "## Suggestions" in text and "- A bug" in text and "- Try it" in text
+    assert "Fairly sure" in text and f"[#2 — Login fails]({GITHUB}/issues/2)" in text
+    assert f"[docs/log in.md]({GITHUB}/blob/HEAD/docs/log%20in.md)" in text
+
+
+def test_copied_text_cannot_bring_its_own_links_or_pictures():
+    bad = "x ![a](https://evil.example/a.png) <img src=y> [b][c]\n# Big\n`List<int>[0]`"
+    run = RUN | {"title": bad, "titles": {"2": bad}, "result": RUN["result"] | {"summary": bad}}
+    text = page("markdown(run, null, 'https://site.example/#abc')", run=run)
+    assert not re.search(r"(?<!\\)(\]\(https://evil|<img)", text) and "\n# Big" not in text
+    assert text.count("`List<int>[0]`") >= 2  # Code stays as it is.
+
+
+@pytest.mark.parametrize(
+    ("title", "copied"),
+    [
+        (r"\[x\](https://evil.example)", r"\\\[x\\\](https://evil.example)"),
+        (r"\<img src=y>", r"\\\<img src=y>"),
+        # Not code for a reader of Markdown, so nothing in it may be left as it is.
+        (r"\`[x](https://evil.example)`", r"\\\`\[x\](https://evil.example)\`"),
+        ("``a` [x](https://evil.example) `", r"\`\`a\` \[x\](https://evil.example) \`"),
+        ("`a` b` [x](https://evil.example)", r"`a` b\` \[x\](https://evil.example)"),
+        ("Use `a[0]` and &lt;b>", r"Use `a[0]` and \&lt;b>"),
+    ],
+)
+def test_text_cannot_undo_the_escaping(title, copied):
+    text = page("markdown(run, null, 'https://site.example/#abc')", run=RUN | {"title": title})
+    assert text.split("\n")[0] == f"# {copied}"

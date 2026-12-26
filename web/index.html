@@ -58,6 +58,8 @@ button {
   font: inherit; font-weight: 600; cursor: pointer; border: 0; border-radius: 1.5rem; min-height: 3rem;
   padding: .5rem 1.5rem; background: var(--accent); color: var(--on-accent);
 }
+.buttons { display: flex; flex-wrap: wrap; gap: .75rem; }
+.second { background: none; color: inherit; box-shadow: inset 0 0 0 1px var(--edge); }
 button:hover:not(:disabled) { opacity: .88; }
 button:disabled { opacity: .5; cursor: progress; }
 :focus-visible { outline: 2px solid var(--link); outline-offset: 3px; }
@@ -90,6 +92,8 @@ main:has(#result > *) .gains { display: none; }
 .tag.question { background: var(--question); color: var(--on-question); }
 .tag.docs { background: var(--docs); color: var(--on-docs); }
 .closed { width: fit-content; background: var(--body); border-radius: .75rem; padding: .5rem 1rem; margin-bottom: 1.75rem; }
+.name { font-size: 1.25rem; line-height: 1.4; font-weight: 600; max-width: 50rem; margin-bottom: 1.75rem; }
+.name:has(+ .closed) { margin-bottom: 1rem; }
 .summary { font-size: clamp(1.3125rem, 2.4vw, 1.625rem); line-height: 1.55; max-width: 50rem; margin-bottom: .75rem; }
 dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 2.5rem; margin: 0; }
 dl > div { padding: 1rem 0 1.25rem; border-top: 1px solid var(--hair); }
@@ -281,13 +285,64 @@ async function busy(button, status, text, work) {
   if (failed) button.focus({preventScroll: true});
 }
 
-// Links are built only from the repo and a number, never from text.
-const issue = (run, number) => el("a", {href: `https://github.com/${run.repo}/issues/${number}`, target: "_blank", rel: "noreferrer"}, `#${number}`);
+// Links are built only from the repo, a number, and the path of a file in the repo.
+const issueUrl = (run, number) => `https://github.com/${run.repo}/issues/${number}`;
+function fileUrl(run, path) {
+  const parts = path.split("/").filter(Boolean);
+  if (!parts.length || path.includes("\\") || parts.some(part => part === "." || part === "..")) return null;
+  return `https://github.com/${run.repo}/blob/HEAD/${parts.map(encodeURIComponent).join("/")}`;
+}
+const named = (run, number) => `#${number}` + (run.titles?.[number] ? ` — ${run.titles[number]}` : "");
+const sourceOf = (run, source) => /^#\d+$/.test(source)
+  ? [named(run, source.slice(1)), issueUrl(run, source.slice(1))]
+  : [source, fileUrl(run, source)];
+const when = (run, timeStyle) => new Date(run.made_at * 1000).toLocaleString("en", {dateStyle: "long", timeStyle});
+const TYPES = {bug: "Bug", feature: "Feature request", question: "Question", docs: "Documentation"};
+const SURE = {low: "Not very sure", medium: "Fairly sure", high: "Quite sure"};
+
+// Text to paste elsewhere. Only our own links may work there. Code between ` stays as it is, but
+// not after a \ or next to a double `: there Markdown would see other code than we do.
+function markdown(run, idea, link) {
+  const plain = value => {
+    const text = String(value).replace(/\s+/g, " ").trim();
+    return text.split(/\\|``/.test(text) ? /(?!)/ : /(`[^`]*`)/)
+      .map((part, i) => i % 2 ? part : part.replace(/[\\`[\]<&]/g, "\\$&")).join("");
+  };
+  const to = (name, url) => url ? `[${plain(name)}](${url})` : plain(name);
+  const issueLink = number => to(named(run, number), issueUrl(run, number));
+  const bullets = items => items.map(item => `- ${item}`).join("\n");
+  const part = (name, text) => text ? [`## ${name}`, text] : [];
+  const r = run.result, s = idea && idea.result;
+  return [
+    `# ${plain(run.title || `Issue #${run.issue_number}`)}`,
+    `${TYPES[r.type]} in ${to(`${run.repo} #${run.issue_number}`, issueUrl(run, run.issue_number))}`,
+    plain(r.summary),
+    ...part("What happens", plain(r.what_happens)),
+    ...part("What was expected", plain(r.expected || "The issue does not say")),
+    ...part("Which part is affected", plain(r.affected_area || "Not clear from the issue")),
+    ...part("What information is missing", bullets(r.missing_info.map(plain)) || "Nothing important seems to be missing"),
+    ...part("Might be the same as", r.duplicate_of ? issueLink(r.duplicate_of) : ""),
+    ...part("Related issues", bullets(r.related.map(issueLink))),
+    ...(s ? [
+      ...part("Suggestions", `Ideas to explore. ${SURE[s.confidence]}.`),
+      ...part("Possible causes", bullets(s.possible_causes.map(plain))),
+      ...part("Next steps", bullets(s.next_steps.map(plain))),
+      ...part("Based on", bullets(s.sources.map(source => to(...sourceOf(idea, source))))),
+    ] : []),
+    // Only the day: the hour means little to a reader in another time zone.
+    `Written by AI on ${when(run)}. Check the original issue for the details. Full page: ${link}`,
+  ].join("\n\n") + "\n";
+}
+
+const out = (name, url) => url ? el("a", {href: url, target: "_blank", rel: "noreferrer"}, name) : name;
+const issue = (run, number) => out(named(run, number), issueUrl(run, number));
 const list = items => el("ul", {}, ...items.map(item => el("li", {}, item)));
 const row = (name, value) => value === null ? [] : [el("div", {}, el("dt", {}, name), el("dd", {}, value))];
 
-const TYPES = {bug: "Bug", feature: "Feature request", question: "Question", docs: "Documentation"};
-const SURE = {low: "Not very sure", medium: "Fairly sure", high: "Quite sure"};
+const CLOSED = {
+  not_planned: "This issue was closed as “not planned”, so it was probably not solved.",
+  duplicate: "This issue was closed as a duplicate of another issue.",
+};
 
 function suggestion(run) {
   if (run.status !== "done") return el("div", {className: "idea"}, el("p", {}, run.message || "There is nothing useful to suggest here. You can try again."));
@@ -299,31 +354,50 @@ function suggestion(run) {
       ...row("Possible causes", r.possible_causes.length ? list(r.possible_causes) : null),
       ...row("Next steps", r.next_steps.length ? list(r.next_steps) : null),
       ...row("How sure is this?", SURE[r.confidence]),
-      ...row("Based on", r.sources.length ? list(r.sources.map(s => /^#\d+$/.test(s) ? issue(run, s.slice(1)) : s)) : "Nothing specific. This is general advice.")));
+      ...row("Based on", r.sources.length ? list(r.sources.map(source => out(...sourceOf(run, source)))) : "Nothing specific. This is general advice.")));
 }
 
 function explanation(run) {
   const r = run.result, done = run.status === "done";
-  const about = el("p", {className: "about"}, done ? el("span", {className: "tag " + r.type}, TYPES[r.type]) : null, el("span", {className: "quiet"}, `${run.repo}, issue `, issue(run, run.issue_number)));
+  const about = el("p", {className: "about"}, done ? el("span", {className: "tag " + r.type}, TYPES[r.type]) : null, el("span", {className: "quiet"}, `${run.repo}, issue `, out(`#${run.issue_number}`, issueUrl(run, run.issue_number))));
   if (!done) return el("div", {className: "result card"}, about,
     el("h2", {}, run.status === "not_answered" ? "This issue could not be explained" : "The explanation did not finish"),
     el("p", {}, run.message || "Something went wrong. Try again later."));
   const status = el("p", {role: "status"});
   const more = el("button", {}, "Get suggestions");
   const answer = el("div", {tabIndex: -1, role: "region", ariaLabel: "Suggestions"});
-  const box = el("div", {className: "more"}, answer, more, status);
+  const copied = el("p", {role: "status"});
+  const link = `${location.origin}/#${run.id}`;
+  let asked = null;
+  const copy = (name, text, done) => el("button", {className: "second", onclick: async () => {
+    copied.className = copied.textContent = "";
+    try {
+      await navigator.clipboard.writeText(text());
+      copied.textContent = done;
+    } catch {
+      copied.className = "bad";
+      copied.textContent = `Your browser did not allow copying. The link to this explanation is ${link}`;
+    }
+  }}, name);
+  const box = el("div", {className: "more"}, answer, el("div", {className: "buttons"}, more,
+    copy("Copy link", () => link, "Link copied. Anyone who has it can read this explanation."),
+    copy("Copy as Markdown", () => markdown(run, asked, link), "Copied. Paste it into an issue, a chat or your notes.")), status, copied);
   more.onclick = () => busy(more, status, "Working on suggestions. This usually takes 5 to 20 seconds.", async () => {
     const idea = await call(`/api/runs/${run.id}/suggestion`, {});
     answer.replaceChildren(suggestion(idea));
-    if (idea.status === "done") more.remove();
+    if (idea.status === "done") {
+      asked = idea;
+      more.remove();
+    }
     answer.focus({preventScroll: true});
     answer.scrollIntoView({block: "nearest"});
   });
   return el("article", {className: "result card"}, about,
-    run.closed ? el("p", {className: "closed"}, "This issue is closed. It may already be solved.") : null,
+    run.title ? el("p", {className: "name"}, run.title) : null,
+    run.closed ? el("p", {className: "closed"}, CLOSED[r.closed_as] || "This issue is closed. It may already be solved.") : null,
     el("h2", {}, el("span", {className: "mark"}, "In simple words")),
     el("p", {className: "summary"}, r.summary),
-    el("p", {className: "quiet"}, "Written by AI. Check the original issue for the details."),
+    el("p", {className: "quiet"}, `Written by AI on ${when(run, "short")}. Check the original issue for the details and later changes.`),
     el("h2", {className: "parts"}, "Broken down"),
     el("dl", {},
       ...row("What happens", r.what_happens),
