@@ -25,7 +25,10 @@ CASE = {
     "should_answer": True,
     "key_facts": ["It crashes"],
 }
-IDEA = {"next_steps": ["Update </script>"], "confidence": "low"}
+IDEA = {
+    "next_steps": ["Update </script>"],
+    "confidence": "low",
+}
 
 
 def script(*replies):
@@ -218,7 +221,7 @@ def test_a_round_is_not_continued_with_another_prompt(folder, monkeypatch, capsy
     evals.main([])
     batch = capsys.readouterr().out.split()[1]
     monkeypatch.setattr(agent, "EXPLAIN_VERSION", "explain_next")
-    with pytest.raises(SystemExit, match="explain_v7.*explain_next"):
+    with pytest.raises(SystemExit, match="explain_v10.*explain_next"):
         evals.main(["--resume", batch])
 
 
@@ -268,3 +271,10 @@ def test_missing_cases_are_explained(folder):
 def test_an_empty_batch_name_starts_no_round(folder, option):
     with pytest.raises(SystemExit, match="No batch"):
         evals.main([option, ""])
+
+
+def test_new_issues_are_a_round_of_their_own(folder, monkeypatch):
+    chosen = []
+    monkeypatch.setattr(evals, "run_cases", lambda *words: chosen.append(words))
+    evals.main(["--fresh"])
+    assert chosen == [("fresh", False, None)]

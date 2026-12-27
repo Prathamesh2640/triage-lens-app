@@ -16,6 +16,7 @@ from app.tools import READ_TOOLS, untrusted
 log = logging.getLogger(__name__)
 
 MAX_MESSAGE = 15_000  # Characters. The daily quota of the judge is small.
+MAX_ISSUE = 6_300  # Characters. The agent itself reads up to 12,000.
 MAX_ANSWER = 3_500  # For the explanation, and for the suggestion. Real ones are far shorter.
 CUT = " [cut]"
 
@@ -78,8 +79,10 @@ def _message(run: dict, key_facts: list[str], idea: dict | None) -> str:
     def answer(result: dict) -> str:
         return untrusted(_cut(json.dumps(result, ensure_ascii=False), MAX_ANSWER))
 
+    # Without the untrusted marks, which are added again around the cut text.
+    issue = untrusted(_cut("\n".join(agent.issue_text(run).splitlines()[1:-1]), MAX_ISSUE))
     facts = "\n".join(f"{i}. {fact}" for i, fact in enumerate(key_facts, 1))
-    start = f"Issue #{run['issue_number']}:\n{agent.issue_text(run)}\n\nOther texts the AI read:\n"
+    start = f"Issue #{run['issue_number']}:\n{issue}\n\nOther texts the AI read:\n"
     end = f"\n\nExplanation:\n{answer(run['result'])}\n\nKey facts:\n{facts}\n\nSuggestion:\n"
     end += answer(idea["result"]) if idea else "There is none."
     reads = _other_reads(run, idea)

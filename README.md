@@ -92,39 +92,39 @@ The website adds two more: 10 runs an hour per visitor, and $0.50 a day for ever
 
 ## Measured results
 
-Model `gemini-3.5-flash-lite`, 24 to 26 December 2026. The test issues come from `encode/httpx`, plus 4 written for this project. 15 cases are for tuning, 10 were kept aside.
+Model `gemini-3.5-flash-lite`, 24 to 27 December 2026. The test issues come from `encode/httpx`, plus 4 written for this project. 15 cases are for tuning, 10 were kept aside.
 
-The website runs `explain_v7`, which searches with the title of the issue and shows more of each similar issue. The kept-aside rounds of `explain_v7` ran on exactly the code that is live. Two small fixes to search excerpts came after its tuning round.
+The website runs `explain_v10` since 27 December 2026. It says why each related issue is related, and keeps the end of a long issue, where logs often have the real error. The kept-aside round ran on exactly the code that is live. Apart from these two additions it is about as good as `explain_v7`, not better.
 
-On the kept-aside cases, `explain_v7` found 2 of 9 duplicates where `explain_v6` found none. It was slightly worse at two things: false duplicates (3 instead of 2) and missing information (24 of 27 instead of 26). These differences are small, and three runs of one case are not three separate cases.
-
-| Metric | Target | `explain_v6`, tuning (15 runs) | **`explain_v7`, tuning (15 runs)** | `explain_v6`, kept aside (30 runs) | **`explain_v7`, kept aside (30 runs)** |
+| Metric | Target | `explain_v7`, tuning (15 runs) | **`explain_v10`, tuning (15 runs)** | `explain_v7`, kept aside (30 runs) | **`explain_v10`, kept aside (10 runs)** |
 |---|---|---|---|---|---|
-| Correct type | ≥ 80% | 14/14 | 14/14 | 27/27 | 27/27 |
-| **Duplicates found** | ≥ 60% | 0/3 | **1/3** | **0/9** | **2/9** |
-| **False duplicates** | ≤ 5% | 0/12 | 0/12 | **2/21 (10%)** | **3/21 (14%)** |
-| Missing information judged correctly | ≥ 80% | 14/14 | 14/14 | 26/27 (96%) | 24/27 (89%) |
-| Right to answer or refuse | ≥ 90% | 15/15 | 15/15 | 30/30 | 30/30 |
-| Valid tool calls | ≥ 90% | 70/72 | 71/72 | 149/151 | 158/159 |
-| Runs that follow all 5 rules | ≥ 85% | 15/15 | 15/15 | 30/30 | 30/30 |
-| Repeated calls | ≤ 5% | 0/72 | 0/72 | 0/151 | 0/159 |
-| Stuck runs | ≤ 5% | 0/15 | 0/15 | 0/30 | 0/30 |
-| Average cost (95th percentile) | | $0.0030 ($0.0052) | $0.0031 ($0.0051) | $0.0034 ($0.0050) | $0.0037 ($0.0055) |
-| Average time (95th percentile) | | 10 s (35 s) | 18 s (26 s) | 18 s (31 s) | 11 s (18 s) |
+| Correct type | ≥ 80% | 14/14 | 14/14 | 27/27 | 9/9 |
+| **Duplicates found** | ≥ 60% | 1/3 | **1/3** | 2/9 | **0/3** |
+| **False duplicates** | ≤ 5% | 0/12 | 0/12 | 3/21 (14%) | **1/7 (14%)** |
+| Missing information judged correctly | ≥ 80% | 14/14 | 13/14 (93%) | 24/27 (89%) | 8/9 (89%) |
+| Right to answer or refuse | ≥ 90% | 15/15 | 15/15 | 30/30 | 10/10 |
+| Valid tool calls | ≥ 90% | 71/72 | 76/78 | 158/159 | 51/53 |
+| Runs that follow all 5 rules | ≥ 85% | 15/15 | 15/15 | 30/30 | 10/10 |
+| Repeated calls | ≤ 5% | 0/72 | 0/78 | 0/159 | 0/53 |
+| Stuck runs | ≤ 5% | 0/15 | 0/15 | 0/30 | 0/10 |
+| Average cost (95th percentile) | | $0.0031 ($0.0051) | $0.0036 ($0.0084) | $0.0037 ($0.0055) | $0.0039 ($0.0067) |
+| Average time (95th percentile) | | 18 s (26 s) | 8 s (12 s) | 11 s (18 s) | 9 s (13 s) |
 
-The time depends mostly on how busy Gemini is. The very first AI call is the same in both versions, and took 0.9 s in the first tuning round and 4.3 s in the second (middle values).
+`explain_v10` also explained 14 new issues from 14 other projects. No run got stuck. All 6 reasons it gave for related issues were true. It called 4 of the issues duplicates: 2 were right, and 2 were only related.
+
+The time depends mostly on how busy Gemini is, so do not read the shorter times as a gain.
 
 ### Finding duplicates
 
 - With `explain_v7` the agent opened the original in all 3 tuning cases. It called one of them a duplicate, and one of the others related.
-- On the kept-aside cases it found the same duplicate, #1444, in 2 of 3 rounds. In the third, one search timed out. It never found the originals of #1162 and #905: no search returned them.
+- On the kept-aside cases it found the same duplicate, #1444, in 2 of 3 rounds. In the third, one search timed out. It never found the originals of #1162 and #905: no search returned them. In its one round there, `explain_v10` found none of the three.
 - The search was chosen on other projects, not on the test cases. On 33 duplicates that maintainers confirmed in 8 projects, a search for two words of the title had the original in its first 5 results 8 times. The whole title had it 13 times. Only 2 more originals were at positions 6 to 20.
 - A quick try on 4 of those 33 named the original 3 times. The 4 were picked because their titles looked promising, so this is not a success rate.
 - It still misses many. Treat "none" as "none found".
 
 ### A second model
 
-The same 15 cases on GPT-OSS 120B, an open model, run at Groq:
+The same 15 cases on GPT-OSS 120B, an open model, run at Groq. Both used `explain_v7`:
 
 | Metric | Gemini 3.5 Flash-Lite | GPT-OSS 120B |
 |---|---|---|
@@ -159,9 +159,9 @@ The second AI is kinder, and it is not reliable alone. It missed the one unsuppo
 
 For `explain_v7` it gave 31/32 key facts, 0/14 unsupported claims, 1/14 with advice and clarity 2.9. Its suggestions are in the next section.
 
-### Two versions of the suggestion prompt
+### Versions of the suggestion prompt
 
-The website uses `suggest_v2` since 26 December 2026. It asks for one small first check that names the exact file, command or setting. Both prompts wrote one suggestion for each of the same 14 explanations of `explain_v7`. The two sides were mixed, and the scores were saved before the prompts were revealed:
+The website uses `suggest_v2`. It asks for one small first check that names the exact file, command or setting. Both prompts wrote one suggestion for each of the same 14 explanations of `explain_v7`. The two sides were mixed, and the scores were saved before the prompts were revealed:
 
 | | `suggest_v1` | **`suggest_v2`** |
 |---|---|---|
@@ -176,6 +176,24 @@ The website uses `suggest_v2` since 26 December 2026. It asks for one small firs
 | Middle time | 6.7 s | 7.2 s |
 
 These questions are stricter than the ones above, so do not compare the two tables. The rules for choosing were written down before the suggestions were made.
+
+Two later versions were tried on new issues from other projects, and neither replaced it:
+
+- `suggest_v3` had to give a first check with both outcomes. On 14 new issues it was better in 3 pairs and worse in 5, because it often asked what the issue already said.
+- `suggest_v4` could look into the project's code, and added quotes that code compares with the source. On 14 other new issues it was better in 7 pairs and worse in 4:
+
+| | **`suggest_v2`** | `suggest_v4` |
+|---|---|---|
+| Better in a pair (3 were equal) | 4 | 7 |
+| Gives one concrete first action | 11/14 | 13/14 |
+| Explains what the outcome means | 1/14 | 4/14 |
+| Uses relevant evidence | 14/14 | 13/14 |
+| Makes unsupported claims | 3/14 | 1/14 |
+| Useful to a newcomer | 12/14 | 13/14 |
+| Average LLM calls | 4.6 | 4.1 |
+| Average cost | $0.0040 | $0.0054 |
+
+The rule asked for at least 4 more pairs, and it had 3. A second AI, which saw each pair in both orders, chose each version 14 times. So `suggest_v4` looks promising but is not proven, and the website does not use it.
 
 ### What does the agent add?
 
@@ -196,15 +214,15 @@ On ordinary issues one call did about as well. But both versions refused to expl
 ### What does not work well
 
 - **Most duplicates are still missed.** See above.
-- **All false duplicates are the same issue.** The agent called #1195 a copy of #1194 twice with `explain_v6`, and in all 3 rounds with `explain_v7`. The two are close, so the expected answer may be too strict.
-- **Suggestions rarely say what the outcome of a check means.** The new prompt does it in 4 of 14, the old one never did.
-- **Some suggestions are still not useful:** 3 of 14 with the new prompt. One also showed code that httpx does not offer.
+- **All false duplicates among the 25 cases are the same issue.** The agent called #1195 a copy of #1194 twice with `explain_v6`, in all 3 rounds with `explain_v7`, and again with `explain_v10`. The two are close, so the expected answer may be too strict.
+- **Suggestions rarely say what the outcome of a check means.** `suggest_v2` did it in 4 of 14, and in 3 of 28 on new issues.
+- **Some suggestions are still not useful:** 3 of 14 with `suggest_v2`, and 3 of 28 on new issues. One also showed code that httpx does not offer.
 
 How far to trust these numbers:
 
 - The groups are small, so one case changes a result a lot. An earlier prompt also found 1 of 3 duplicates once.
 - The kept-aside cases were also measured with earlier versions, and the prompt was changed after that. So they are not completely unseen.
-- Only 4 of the 25 cases have missing information. `explain_v6` noticed it every time, in 6 runs. `explain_v7` noticed it in 4 of 6: it missed #2706 twice.
+- Only 4 of the 25 cases have missing information. `explain_v6` noticed it every time, in 6 runs. `explain_v7` noticed it in 4 of 6: it missed #2706 twice. `explain_v10` noticed it in 4 of 4, but once asked for details that were not needed in each of its two rounds.
 - Some issues can fairly be called two types. Those cases accept either.
 - An AI assistant also wrote the expected answers. A few were corrected after checking them against the issues again. No person has checked them.
 - The cost counts a call that timed out at the most it could have cost.
@@ -239,6 +257,7 @@ The guards made no difference here: this model did not loop, even when its tools
 ```
 python -m evals.run                         15 tuning cases
 python -m evals.run --final                 10 cases kept aside
+python -m evals.run --fresh                 new issues, to compare versions
 python -m evals.run --stress --guards off   5 forced failures
 python -m evals.run --show <batch>          print a saved round
 python -m evals.run --suggest <batch>       make suggestions for a round
@@ -280,7 +299,7 @@ The cases are not in this repo. `evals/run.py` reads them from `evals/cases.json
 [{"id": "s-1", "title": "App freezes", "body": "It freezes on save.", "break": ["search_down"]}]
 ```
 
-`set` is `tuning` or `final`. `break` can hold `search_down` and `issue_down`.
+`set` is `tuning`, `final` or `fresh`. `break` can hold `search_down` and `issue_down`.
 
 `evals.search` saves GitHub's answers and uses them again. Add `--fresh` to ask GitHub again. Its pairs file lies in `evals` too:
 

@@ -313,6 +313,7 @@ function markdown(run, idea, link) {
   const bullets = items => items.map(item => `- ${item}`).join("\n");
   const part = (name, text) => text ? [`## ${name}`, text] : [];
   const r = run.result, s = idea && idea.result;
+  const why = number => r.why_related?.[number] ? `: ${plain(r.why_related[number])}` : "";
   return [
     `# ${plain(run.title || `Issue #${run.issue_number}`)}`,
     `${TYPES[r.type]} in ${to(`${run.repo} #${run.issue_number}`, issueUrl(run, run.issue_number))}`,
@@ -322,7 +323,7 @@ function markdown(run, idea, link) {
     ...part("Which part is affected", plain(r.affected_area || "Not clear from the issue")),
     ...part("What information is missing", bullets(r.missing_info.map(plain)) || "Nothing important seems to be missing"),
     ...part("Might be the same as", r.duplicate_of ? issueLink(r.duplicate_of) : ""),
-    ...part("Related issues", bullets(r.related.map(issueLink))),
+    ...part("Related issues", bullets(r.related.map(number => issueLink(number) + why(number)))),
     ...(s ? [
       ...part("Suggestions", `Ideas to explore. ${SURE[s.confidence]}.`),
       ...part("Possible causes", bullets(s.possible_causes.map(plain))),
@@ -338,6 +339,9 @@ const out = (name, url) => url ? el("a", {href: url, target: "_blank", rel: "nor
 const issue = (run, number) => out(named(run, number), issueUrl(run, number));
 const list = items => el("ul", {}, ...items.map(item => el("li", {}, item)));
 const row = (name, value) => value === null ? [] : [el("div", {}, el("dt", {}, name), el("dd", {}, value))];
+
+const related = run => list(run.result.related.map(number => el("div", {}, issue(run, number),
+  run.result.why_related?.[number] ? el("p", {className: "quiet"}, run.result.why_related[number]) : null)));
 
 const CLOSED = {
   not_planned: "This issue was closed as “not planned”, so it was probably not solved.",
@@ -405,7 +409,7 @@ function explanation(run) {
       ...row("Which part is affected", r.affected_area || "Not clear from the issue"),
       ...row("What information is missing", r.missing_info.length ? list(r.missing_info) : "Nothing important seems to be missing"),
       ...row("Might be the same as", r.duplicate_of ? issue(run, r.duplicate_of) : null),
-      ...row("Related issues", r.related.length ? list(r.related.map(n => issue(run, n))) : null)),
+      ...row("Related issues", r.related.length ? related(run) : null)),
     box);
 }
 

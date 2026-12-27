@@ -10,6 +10,8 @@ import httpx
 log = logging.getLogger(__name__)
 
 MAX_BODY = 6000
+MAX_OWN_BODY = 12_000  # The issue that is explained gets more room.
+MAX_END = 3000  # Of that, for the end: logs often have the real error in their last lines.
 MAX_FILE = 8000
 MAX_RESULTS = 5
 MAX_NAMES = 100
@@ -94,6 +96,15 @@ def _cut(text: str, limit: int) -> str:
     return text if len(text) <= limit else _shorten(text, limit) + note
 
 
+def _cut_middle(text: str, limit: int) -> str:
+    """Keep the start and the end. The end starts on a new line, so no link is cut in half."""
+    if len(text) <= limit:
+        return text
+    end = text[-MAX_END:].partition("\n")[2]
+    note = "\n[A part is left out here. The original is longer.]\n"
+    return _shorten(text, limit - MAX_END) + note + end
+
+
 def get_issue(client: httpx.Client, repo: str, number: int, before: str | None = None) -> dict:
     """Evals pass before (YYYY-MM-DD) to hide issues that did not exist yet."""
     response = _get(client, f"/repos/{repo}/issues/{number}")
@@ -112,11 +123,12 @@ def closed_as(issue: dict) -> str | None:
     return reason if issue["state"] == "closed" and reason in CLOSED_AS else None
 
 
-def describe(issue: dict) -> str:
+def describe(issue: dict, limit: int = MAX_BODY) -> str:
     """What the LLM reads."""
     # Labels, comments and the closing reason are left out: they give away the answer in evals.
     kind = "Pull request" if "pull_request" in issue else "Issue"
-    body = _cut(issue["body"] or "(no description)", MAX_BODY)
+    text = issue["body"] or "(no description)"
+    body = _cut(text, limit) if limit == MAX_BODY else _cut_middle(text, limit)
     return (
         f"{kind} #{issue['number']}: {issue['title']}\n"
         f"State: {issue['state']}\nCreated: {issue['created_at'][:10]}\n\n{body}"

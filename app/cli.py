@@ -79,7 +79,11 @@ def _show_explanation(run: dict) -> None:
     _show_list("Missing information", result["missing_info"], "none")
     if result["duplicate_of"]:
         show(f"Possible duplicate of: {link}{result['duplicate_of']}")
-    _show_list("Related issues", [f"{link}{n}" for n in result["related"]], "none found")
+    why = result.get("why_related", {})
+    related = [
+        link + str(n) + (f" ({why[str(n)]})" if str(n) in why else "") for n in result["related"]
+    ]
+    _show_list("Related issues", related, "none found")
 
 
 def _show_suggestion(run: dict) -> None:

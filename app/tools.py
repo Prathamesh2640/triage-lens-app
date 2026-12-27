@@ -140,7 +140,7 @@ def make_tools(run: dict, client: httpx.Client) -> list[Function]:
         """
         nonlocal title
         issue = github.get_issue(client, repo, number, None if number == target else before)
-        text = github.describe(issue)
+        text = github.describe(issue, github.MAX_OWN_BODY if number == target else github.MAX_BODY)
         if number == target:
             run["closed_as"] = None if before else github.closed_as(issue)
             title = text.partition("\n")[0].partition(": ")[2]
@@ -190,6 +190,7 @@ def make_tools(run: dict, client: httpx.Client) -> list[Function]:
         missing_info: list[str] | None = None,
         duplicate_of: int | None = None,
         related: list[int] | None = None,
+        related_reasons: list[str] | None = None,
     ) -> str:
         """Give the final explanation. This ends the run. Do not include advice or fixes.
 
@@ -202,6 +203,8 @@ def make_tools(run: dict, client: httpx.Client) -> list[Function]:
             missing_info: Details a reader would still need. Leave empty if none.
             duplicate_of: Number of the issue this repeats. Open it with get_issue first.
             related: Up to 3 numbers of other issues on the same topic.
+            related_reasons: For each number in related, in the same order: in at most 15 words,
+                what both issues have in common.
         """
         if _is_blank(summary) or _is_blank(what_happens):
             raise Refused("summary and what_happens cannot be empty.")
@@ -230,6 +233,11 @@ def make_tools(run: dict, client: httpx.Client) -> list[Function]:
             "duplicate_of": duplicate_of,
             "related": others,
         }
+        numbers, reasons = related or [], related_reasons or []
+        if len(numbers) == len(reasons):  # Else nobody knows which reason belongs to which issue.
+            why = dict(zip(numbers, reasons, strict=True))
+            if why := {str(n): why[n] for n in others if not _is_blank(why[n])}:
+                result["why_related"] = why
         if reason := run.get("closed_as"):
             result["closed_as"] = reason
         end_run(run, "done", result=_without_unknown_links(result, reads))

@@ -137,3 +137,15 @@ def test_copied_text_cannot_bring_its_own_links_or_pictures():
 def test_text_cannot_undo_the_escaping(title, copied):
     text = page("markdown(run, null, 'https://site.example/#abc')", run=RUN | {"title": title})
     assert text.split("\n")[0] == f"# {copied}"
+
+
+SHOWN = "(el = (tag, options, ...inside) => inside.flat().filter(x => x !== null).join(' '), "
+
+
+def test_related_issues_show_why():
+    run = RUN | {"result": RUN["result"] | {"why_related": {"2": "Both <i>fail</i>."}}}
+    text = page("markdown(run, null, 'https://site.example/#abc')", run=run)
+    assert f"- [#2 — Login fails]({GITHUB}/issues/2): Both \\<i>fail\\</i>." in text
+    assert f"- [#4]({GITHUB}/issues/4)\n" in text
+    shown = page(SHOWN + "related(run))", run=run)
+    assert "#2 — Login fails Both <i>fail</i>." in shown and "#4" in shown

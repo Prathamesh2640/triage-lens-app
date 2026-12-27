@@ -395,6 +395,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="python -m evals.run")
     only = parser.add_mutually_exclusive_group()
     only.add_argument("--final", action="store_true", help="run the 10 cases kept aside")
+    only.add_argument("--fresh", action="store_true", help="run the cases no prompt was tuned on")
     only.add_argument("--stress", action="store_true", help="run the 5 forced-failure cases")
     only.add_argument("--show", metavar="BATCH", help="print a saved batch and the hand scores")
     only.add_argument("--suggest", metavar="BATCH", help="make suggestions for a saved batch")
@@ -435,7 +436,8 @@ def main(argv: list[str] | None = None) -> None:
         cli.open_database()
         write_page(rows_of(options.page), load("cases.json"), options.page)
     else:
-        run_cases("final" if options.final else "tuning", options.second, options.single)
+        chosen = "final" if options.final else "fresh" if options.fresh else "tuning"
+        run_cases(chosen, options.second, options.single)
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ from app.tools import make_tools, untrusted
 
 log = logging.getLogger(__name__)
 
-EXPLAIN_VERSION = "explain_v7"
+EXPLAIN_VERSION = "explain_v10"
 EXPLAIN_PROMPT = """\
 You explain GitHub issues to people who are new to the project. You work on
 one issue only.
@@ -50,6 +50,7 @@ Writing the explanation:
   it empty or list it in missing_info.
 - Do not give advice, fixes or your own guesses about the cause. If the
   reporter suggests a cause or fix, say that it is the reporter's view.
+- For each related issue, say in related_reasons what both have in common.
 
 Use cannot_answer if the issue is empty, spam or abusive, or cannot be
 understood after a reasonable check.
