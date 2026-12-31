@@ -147,7 +147,8 @@ def result() -> None:
         raise SystemExit("compare_scores.json was made with another page.")
     pairs, scored = key["pairs"], scores["pairs"]
     names = sorted({name for sides in pairs.values() for name in sides.values()})
-    print(f"Scored by {scores['scored_by']}, {len(scored)} pairs of {len(pairs)}, {key['model']}")
+    who = f" by {scores['scored_by']}" if "scored_by" in scores else ""
+    print(f"Scored{who} {len(scored)} pairs of {len(pairs)}, {key['model']}")
     print(f"{'':<34}{names[0]:>12}{names[1]:>12}")
     for question, title in QUESTIONS.items():
         yes = dict.fromkeys(names, 0)

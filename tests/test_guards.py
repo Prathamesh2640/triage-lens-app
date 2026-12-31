@@ -206,3 +206,13 @@ def test_the_retry_respects_the_call_limit(run, monkeypatch):
     monkeypatch.setattr(guards, "MAX_LLM_CALLS", 1)
     start(run, failing(1))
     assert db.totals(run["id"])["llm_calls"] == 1 and run["stop_reason"] == "outage"
+
+
+def test_counting_calls_does_not_read_every_step(client, monkeypatch):
+    monkeypatch.setattr(db, "get_steps", lambda run_id: pytest.fail("Read every step."))
+    run = db.create_run(
+        mode="explain", repo="own/repo", issue_number=1, model="m", prompt_version="v"
+    )
+    hook = guards.guard_tools(run)
+    assert hook("read_file", lambda path: "text", {"path": "a"}) == "text"
+    assert hook("read_file", lambda path: "new", {"path": "a"}).startswith("text\n")

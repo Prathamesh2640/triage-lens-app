@@ -91,10 +91,12 @@ def send(run_id: str) -> None:
     """Does nothing without keys. A problem here is logged and never reaches the visitor."""
     keys = os.getenv("LANGFUSE_PUBLIC_KEY"), os.getenv("LANGFUSE_SECRET_KEY")
     address = os.getenv("LANGFUSE_BASE_URL")
-    run = db.get_run(run_id) if all(keys) and address else None
-    if not run:
+    if not (all(keys) and address):
         return
     try:
+        run = db.get_run(run_id)
+        if not run:
+            return
         reply = httpx.post(
             f"{str(address).rstrip('/')}/api/public/otel/v1/traces",
             json=trace(run, db.get_steps(run_id)),

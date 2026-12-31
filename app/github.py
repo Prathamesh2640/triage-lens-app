@@ -97,10 +97,13 @@ def _cut(text: str, limit: int) -> str:
 
 
 def _cut_middle(text: str, limit: int) -> str:
-    """Keep the start and the end. The end starts on a new line, so no link is cut in half."""
+    """Keep the start and the end. The end starts after a line break or space, never in a link."""
     if len(text) <= limit:
         return text
-    end = text[-MAX_END:].partition("\n")[2]
+    tail = text[-MAX_END:]
+    end = tail.partition("\n")[2]
+    if len(end) < MAX_END // 2:  # One very long line, which would be lost.
+        end = "".join(tail.split(None, 1)[1:])
     note = "\n[A part is left out here. The original is longer.]\n"
     return _shorten(text, limit - MAX_END) + note + end
 

@@ -4,6 +4,7 @@ import json
 import re
 import secrets
 import time
+from collections.abc import Sequence
 
 import sqlalchemy as sa
 
@@ -183,6 +184,7 @@ def get_suggestion(parent_run_id: str) -> dict | None:
 def give_up_stuck_suggestion(parent_run_id: str, max_seconds: int) -> None:
     stuck = (
         (runs.c.parent_run_id == parent_run_id)
+        & (runs.c.mode == "suggest")
         & (runs.c.status == "running")
         & (runs.c.created_at < time.time() - max_seconds)
     )
@@ -210,12 +212,28 @@ def get_steps(run_id: str) -> list[dict]:
         return [dict(row) for row in connection.execute(query).mappings()]
 
 
+def _count_steps(run_id: str, *conditions: sa.ColumnElement[bool]) -> int:
+    query = sa.select(sa.func.count()).where(steps.c.run_id == run_id, *conditions)
+    with engine.connect() as connection:
+        return connection.execute(query).scalar_one()
+
+
+def count_tool_calls(run_id: str, final_tools: Sequence[str], is_final: bool) -> int:
+    """Tool calls that gave a final answer, or all the others. Blocked ones count too."""
+    final = steps.c.name.in_(final_tools)
+    return _count_steps(run_id, steps.c.kind != "llm", final if is_final else ~final)
+
+
 def count_calls(run_id: str, fingerprint: str) -> int:
-    return sum(step["fingerprint"] == fingerprint for step in get_steps(run_id))
+    return _count_steps(run_id, steps.c.fingerprint == fingerprint)
 
 
 def first_result(run_id: str, fingerprint: str) -> str:
-    return next(s["result"] for s in get_steps(run_id) if s["fingerprint"] == fingerprint)
+    query = sa.select(steps.c.result).where(
+        steps.c.run_id == run_id, steps.c.fingerprint == fingerprint
+    )
+    with engine.connect() as connection:
+        return connection.execute(query.order_by(steps.c.position).limit(1)).scalar_one()
 
 
 def cost_since(moment: float) -> float:

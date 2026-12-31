@@ -99,3 +99,12 @@ def test_a_broken_dashboard_never_costs_the_answer(client, sent, monkeypatch, ca
 def test_a_trace_is_never_made_public(client, sent):
     explain(client)
     assert "public" not in json.dumps(sent[0]["json"])
+
+
+def test_a_run_that_cannot_be_read_for_the_dashboard_costs_nothing(sent, monkeypatch, caplog):
+    def broken(run_id):
+        raise RuntimeError("database is gone")
+
+    monkeypatch.setattr(db, "get_run", broken)
+    tracing.send("x")
+    assert sent == [] and "could not be sent" in caplog.text

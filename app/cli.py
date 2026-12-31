@@ -74,9 +74,9 @@ def _show_explanation(run: dict) -> None:
     show()
     show(f"Type: {result['type']}")
     show(f"What happens: {result['what_happens']}")
-    show(f"Expected: {result['expected'] or 'not stated'}")
-    show(f"Affected area: {result['affected_area'] or 'unclear'}")
-    _show_list("Missing information", result["missing_info"], "none")
+    show(f"Expected: {result['expected'] or 'not covered'}")
+    show(f"Affected area: {result['affected_area'] or 'not covered'}")
+    _show_list("Missing information", result["missing_info"], "none noticed")
     if result["duplicate_of"]:
         show(f"Possible duplicate of: {link}{result['duplicate_of']}")
     why = result.get("why_related", {})
@@ -154,6 +154,9 @@ def main(argv: list[str]) -> None:
 def clean_log(record: logging.LogRecord) -> bool:
     """A filter that keeps text from strangers from faking log lines or controlling a terminal."""
     record.msg, record.args = " ".join(without_hidden_characters(record.getMessage()).split()), ()
+    if record.exc_info:  # An error can quote strangers too. The mark shows which lines are ours.
+        lines = logging.Formatter().formatException(record.exc_info).splitlines()
+        record.exc_text = "\n".join("  | " + without_hidden_characters(line) for line in lines)
     return True
 
 

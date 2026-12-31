@@ -43,3 +43,12 @@ def test_the_end_of_a_long_issue_cannot_start_inside_a_link(client, github):
     github.issues[1] = issue_json(1, body=body)
     text = gh.describe(gh.get_issue(client, REPO, 1), gh.MAX_OWN_BODY)
     assert text.endswith("\nlast line") and "bbbb" not in text.partition("left out here")[2]
+
+
+@pytest.mark.parametrize("last", ["", "\n", "\nBye"])
+def test_the_end_of_one_very_long_line_is_kept(last):
+    text = gh._cut_middle("word " * 5000 + "https://a.example/x the real error" + last, 12_000)
+    assert "the real error" in text.partition("left out here")[2]
+    # Without a space nobody can tell whether the end starts inside a link.
+    whole = gh._cut_middle("https://evil.example/" + "b" * 20_000 + last, 12_000)
+    assert "bbbb" not in whole.partition("left out here")[2]

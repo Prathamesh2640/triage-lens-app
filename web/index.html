@@ -300,13 +300,21 @@ const when = (run, timeStyle) => new Date(run.made_at * 1000).toLocaleString("en
 const TYPES = {bug: "Bug", feature: "Feature request", question: "Question", docs: "Documentation"};
 const SURE = {low: "Not very sure", medium: "Fairly sure", high: "Quite sure"};
 
-// Text to paste elsewhere. Only our own links may work there. Code between ` stays as it is, but
+// For a part the AI left empty. The issue may have it, so this must not say that it does not.
+const NOT_COVERED = "Not covered in this explanation. Check the original issue.";
+const NONE_NOTICED = "No missing details were noticed";
+
+// Text to paste elsewhere. Only our own links may work there, so an address or @name becomes code:
+// GitHub makes a link of it even without [ ], and a \ does not stop that for @. Code stays, but
 // not after a \ or next to a double `: there Markdown would see other code than we do.
 function markdown(run, idea, link) {
   const plain = value => {
     const text = String(value).replace(/\s+/g, " ").trim();
     return text.split(/\\|``/.test(text) ? /(?!)/ : /(`[^`]*`)/)
-      .map((part, i) => i % 2 ? part : part.replace(/[\\`[\]<&]/g, "\\$&")).join("");
+      .map((part, i, all) => i % 2 ? part : part
+        .replace(/[^\s`]*(?::\/\/|www\.|@)[^\s`]+|[\\`[\]<&]/gi, found => found.length > 1 ? `\`${found}\`` : "\\" + found)
+        // Two codes that touch would be read as one.
+        .replace(/^`/, i ? " `" : "`").replace(/`$/, i < all.length - 1 ? "` " : "`")).join("");
   };
   const to = (name, url) => url ? `[${plain(name)}](${url})` : plain(name);
   const issueLink = number => to(named(run, number), issueUrl(run, number));
@@ -319,9 +327,9 @@ function markdown(run, idea, link) {
     `${TYPES[r.type]} in ${to(`${run.repo} #${run.issue_number}`, issueUrl(run, run.issue_number))}`,
     plain(r.summary),
     ...part("What happens", plain(r.what_happens)),
-    ...part("What was expected", plain(r.expected || "The issue does not say")),
-    ...part("Which part is affected", plain(r.affected_area || "Not clear from the issue")),
-    ...part("What information is missing", bullets(r.missing_info.map(plain)) || "Nothing important seems to be missing"),
+    ...part("What was expected", plain(r.expected || NOT_COVERED)),
+    ...part("Which part is affected", plain(r.affected_area || NOT_COVERED)),
+    ...part("What information is missing", bullets(r.missing_info.map(plain)) || NONE_NOTICED),
     ...part("Might be the same as", r.duplicate_of ? issueLink(r.duplicate_of) : ""),
     ...part("Related issues", bullets(r.related.map(number => issueLink(number) + why(number)))),
     ...(s ? [
@@ -405,9 +413,9 @@ function explanation(run) {
     el("h2", {className: "parts"}, "Broken down"),
     el("dl", {},
       ...row("What happens", r.what_happens),
-      ...row("What was expected", r.expected || "The issue does not say"),
-      ...row("Which part is affected", r.affected_area || "Not clear from the issue"),
-      ...row("What information is missing", r.missing_info.length ? list(r.missing_info) : "Nothing important seems to be missing"),
+      ...row("What was expected", r.expected || NOT_COVERED),
+      ...row("Which part is affected", r.affected_area || NOT_COVERED),
+      ...row("What information is missing", r.missing_info.length ? list(r.missing_info) : NONE_NOTICED),
       ...row("Might be the same as", r.duplicate_of ? issue(run, r.duplicate_of) : null),
       ...row("Related issues", r.related.length ? related(run) : null)),
     box);
@@ -429,12 +437,15 @@ document.forms[0].onsubmit = event => {
   });
 };
 async function open() {
-  if (!/^#[\w-]{16}$/.test(location.hash)) return;
+  const asked = location.hash;
+  if (!/^#[\w-]{16}$/.test(asked)) return;
   $("status").className = $("status").textContent = "";
   try {
-    const run = await call("/api/runs/" + location.hash.slice(1));
-    if (run.mode === "explain") show(run);
+    const run = await call("/api/runs/" + asked.slice(1));
+    // The visitor may have opened another one while this was loading.
+    if (run.mode === "explain" && location.hash === asked) show(run);
   } catch (error) {
+    if (location.hash !== asked) return;
     $("status").className = "bad";
     $("status").textContent = error.message;
   }

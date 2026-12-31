@@ -1,7 +1,12 @@
+import os
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 from conftest import REPO
 
 from app import db
+
+POSTGRES = os.getenv("TEST_POSTGRES_URL", "")
 
 
 def new_run(**changes):
@@ -82,3 +87,32 @@ def test_a_failed_first_connection_is_tried_again(monkeypatch, tmp_path):
         with pytest.raises(ZeroDivisionError):
             db.connect(f"sqlite:///{tmp_path}/new.db")
     assert not hasattr(db, "engine")  # The site takes an engine as a sign that all is ready.
+
+
+def test_clicks_at_the_same_moment_never_pass_the_limit():
+    with ThreadPoolExecutor(8) as pool:
+        keys = list(pool.map(lambda _: db.add_visit("v", 1000.0, 3, 3600), range(8)))
+    allowed = [key for key in keys if key]
+    assert len(allowed) <= 3 and db.visits_since(0) == len(allowed)
+
+
+@pytest.mark.skipif(not POSTGRES, reason="Only on Postgres")
+def test_servers_that_start_together_create_the_tables_once():
+    db.metadata.drop_all(db.engine)
+    with ThreadPoolExecutor(6) as pool:
+        list(pool.map(db.connect, [POSTGRES] * 6))
+    assert db.get_run(new_run()["id"])
+
+
+@pytest.mark.skipif(not POSTGRES, reason="Only on Postgres")
+def test_a_connection_that_the_host_closed_is_replaced(run):
+    other = db.sa.create_engine(db.engine.url)
+    with other.connect() as connection:
+        connection.execute(
+            db.sa.text(
+                "select pg_terminate_backend(pid) from pg_stat_activity "
+                "where datname = current_database() and pid <> pg_backend_pid()"
+            )
+        )
+    other.dispose()
+    assert db.get_run(run["id"])["id"] == run["id"]

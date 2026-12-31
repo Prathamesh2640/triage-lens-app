@@ -146,7 +146,7 @@ def test_hand_scores_are_reported_with_who_gave_them():
     assert "Advice leaks               0% (0/2)" in text
     assert "Clarity (1 to 3)           2.5 (2 read)" in text
     assert "Useful suggestions         50% (1/2)" in text
-    assert "one person" in text
+    assert "Scored by someone not recorded, so" in text
     assert "an AI assistant, not a person" in hand_report(
         scores | {"scored_by": "an AI assistant, not a person"}
     )

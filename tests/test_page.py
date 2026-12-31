@@ -44,22 +44,29 @@ IDEA = {
 GITHUB = "https://github.com/own/repo"
 
 
-def page(expression: str, **values):
-    """The value of an expression that uses the page's own functions."""
+def in_node(script: str):
     node = shutil.which("node")
     if not node:
         assert not os.getenv("CI"), "Without Node nothing below would be tested."
         pytest.skip("Node is not installed")
-    text = (main.WEB / "index.html").read_text(encoding="utf-8")
-    start = text.index("// Links are built only from")
-    script = text[start : text.index("function suggestion(", start)]
-    names = "".join(f"const {name} = {json.dumps(value)};\n" for name, value in values.items())
-    script += f"{names}process.stdout.write(JSON.stringify({expression}))"
     done = subprocess.run(
         [node, "-"], check=False, input=script.encode(), capture_output=True, timeout=30
     )
     assert not done.returncode, done.stderr.decode()
     return json.loads(done.stdout)
+
+
+def part_of_page(first: str, end: str) -> str:
+    text = (main.WEB / "index.html").read_text(encoding="utf-8")
+    start = text.index(first)
+    return text[start : text.index(end, start)]
+
+
+def page(expression: str, **values):
+    """The value of an expression that uses the page's own functions."""
+    script = part_of_page("// Links are built only from", "function suggestion(")
+    names = "".join(f"const {name} = {json.dumps(value)};\n" for name, value in values.items())
+    return in_node(f"{script}{names}process.stdout.write(JSON.stringify({expression}))")
 
 
 @pytest.mark.parametrize(
@@ -96,7 +103,7 @@ def test_the_copied_text_has_every_part():
         f"[own/repo #1]({GITHUB}/issues/1)",
         "Login crashes.",
         "The app closes.",
-        "The issue does not say",
+        "## What was expected\n\nNot covered in this explanation. Check the original issue.",
         "- App version\n- Browser",
         f"[#3 — Old crash]({GITHUB}/issues/3)",
         f"- [#2 — Login fails]({GITHUB}/issues/2)\n- [#4]({GITHUB}/issues/4)",
@@ -118,19 +125,27 @@ def test_copied_text_cannot_bring_its_own_links_or_pictures():
     bad = "x ![a](https://evil.example/a.png) <img src=y> [b][c]\n# Big\n`List<int>[0]`"
     run = RUN | {"title": bad, "titles": {"2": bad}, "result": RUN["result"] | {"summary": bad}}
     text = page("markdown(run, null, 'https://site.example/#abc')", run=run)
-    assert not re.search(r"(?<!\\)(\]\(https://evil|<img)", text) and "\n# Big" not in text
+    outside = re.sub(r"(?<!\\)`[^`]*`", "", text)  # Nothing works inside code.
+    assert "evil.example" not in outside and "\n# Big" not in text
+    assert not re.search(r"(?<!\\)<img", outside)
     assert text.count("`List<int>[0]`") >= 2  # Code stays as it is.
 
 
 @pytest.mark.parametrize(
     ("title", "copied"),
     [
-        (r"\[x\](https://evil.example)", r"\\\[x\\\](https://evil.example)"),
+        (r"\[x\](https://evil.example)", r"`\[x\](https://evil.example)`"),
         (r"\<img src=y>", r"\\\<img src=y>"),
         # Not code for a reader of Markdown, so nothing in it may be left as it is.
-        (r"\`[x](https://evil.example)`", r"\\\`\[x\](https://evil.example)\`"),
-        ("``a` [x](https://evil.example) `", r"\`\`a\` \[x\](https://evil.example) \`"),
-        ("`a` b` [x](https://evil.example)", r"`a` b\` \[x\](https://evil.example)"),
+        (r"\`[x](https://evil.example)`", r"\\\``[x](https://evil.example)`\`"),
+        ("``a` [x](https://evil.example) `", r"\`\`a\` `[x](https://evil.example)` \`"),
+        ("`a` b` [x](https://evil.example)", r"`a` b\` `[x](https://evil.example)`"),
+        # GitHub makes links of these without any [ ], and @name also calls that person.
+        ("See https://evil.example/a, ok", "See `https://evil.example/a,` ok"),
+        ("WWW.evil.example a@evil.example", "`WWW.evil.example` `a@evil.example`"),
+        ("Ask @octocat about @types/node", "Ask `@octocat` about `@types/node`"),
+        ("`a`https://evil.example`b`", "`a` `https://evil.example` `b`"),
+        ("a @ b and https:// alone", "a @ b and https:// alone"),
         ("Use `a[0]` and &lt;b>", r"Use `a[0]` and \&lt;b>"),
     ],
 )
@@ -149,3 +164,33 @@ def test_related_issues_show_why():
     assert f"- [#4]({GITHUB}/issues/4)\n" in text
     shown = page(SHOWN + "related(run))", run=run)
     assert "#2 — Login fails Both <i>fail</i>." in shown and "#4" in shown
+
+
+def test_a_part_the_ai_left_empty_is_not_called_a_gap_in_the_issue():
+    """An empty part only says that the AI gave nothing. The issue may well have it."""
+    empty = RUN["result"] | {"affected_area": None, "missing_info": []}
+    text = page("markdown(run, null, 'https://site.example/#abc')", run=RUN | {"result": empty})
+    assert text.count("Not covered in this explanation. Check the original issue.") == 2
+    assert "No missing details were noticed" in text
+    whole = (main.WEB / "index.html").read_text(encoding="utf-8")
+    for claim in ("The issue does not say", "Not clear from the issue", "Nothing important"):
+        assert claim not in whole
+
+
+@pytest.mark.parametrize("late", ["{id: 'a', mode: 'explain'}", "Promise.reject(Error('gone'))"])
+def test_a_late_answer_does_not_replace_the_explanation_opened_after_it(late):
+    script = """
+const waiting = {}, shown = [], box = {}, location = {hash: "#" + "a".repeat(16)};
+const $ = () => box, show = run => shown.push(run.id);
+const call = path => new Promise(done => { waiting[path.at(-1)] = done; });
+"""
+    script += part_of_page("async function open()", "\nopen();")
+    script += f"""
+const first = open();
+location.hash = "#" + "b".repeat(16);
+const second = open();
+waiting.b({{id: "b", mode: "explain"}});
+second.then(() => waiting.a({late})).then(() => first)
+  .then(() => process.stdout.write(JSON.stringify([shown, box.textContent])));
+"""
+    assert in_node(script) == [["b"], ""]

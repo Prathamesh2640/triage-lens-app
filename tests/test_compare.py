@@ -149,7 +149,7 @@ def scores(folder, better="A", **changes):  # noqa: F811
         case: {"A": MARKS, "B": MARKS | {"useful": False}, "better": better}
         for case in key["pairs"]
     }
-    saved = {"id": key["id"], "scored_by": "one person", "pairs": pairs} | changes
+    saved = {"id": key["id"], "pairs": pairs} | changes
     (folder / "compare_scores.json").write_text(json.dumps(saved), encoding="utf-8")
     return key
 
@@ -163,7 +163,7 @@ def test_the_result_names_the_prompts_only_after_scoring(round_of_six, capsys):
     compare.main(["result"])
     out = capsys.readouterr().out
     first = sum(row["A"] == "suggest_a" for row in key["pairs"].values())
-    assert "one person" in out and "6 pairs" in out
+    assert out.startswith("Scored 6 pairs of 6, ") and "person" not in out
     useful = next(line for line in out.splitlines() if line.startswith("Useful to a newcomer"))
     assert useful.split()[-2:] == [f"{first}/6", f"{6 - first}/6"]
     assert f"suggest_a is better: {first}" in out and f"suggest_b is better: {6 - first}" in out
@@ -228,3 +228,7 @@ def test_no_suggestion_is_started_without_room_for_it(round_of_six, monkeypatch)
     monkeypatch.setattr(compare.budget, "enough", lambda: False)
     assert "0 of 6 are ready" in round_of_six("suggest_a")
     assert not round_of_six.made
+
+
+def test_the_page_does_not_claim_that_a_person_scored():
+    assert "person" not in (compare.FOLDER / "compare_template.htm").read_text("utf-8")

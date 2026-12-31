@@ -43,6 +43,8 @@ Copy-Item .env.example .env
 pytest
 ```
 
+The tests use SQLite. GitHub also runs the database and website tests on Postgres, as the site does. To do that yourself, set `TEST_POSTGRES_URL` to a database named `triage_test`. Every table in it is deleted.
+
 The second line lets this one window run the activation script. On macOS or Linux, skip it and use `python3.12 -m venv .venv`, `source .venv/bin/activate` and `cp`.
 
 Then fill in `.env`. The agent needs `GEMINI_API_KEY` and `GITHUB_TOKEN`; the tests need neither. Use a fine-grained GitHub token with public repository read-only access.
@@ -55,7 +57,7 @@ python -m app.cli suggest <run id>    suggest causes and next steps for it
 python -m app.cli trace <run id>      show every step, with its time and cost
 ```
 
-Each explanation ends with its run ID. Suggestions are ideas, not tested fixes.
+A part marked "not covered" was left empty by the AI. The issue may still have it. Each explanation ends with its run ID. Suggestions are ideas, not tested fixes.
 
 ### Website
 
@@ -88,13 +90,15 @@ Gemini's free tier allowed 15 LLM requests per minute and 500 per day when this 
 
 The agent can only read, and only from the repo in the link.
 
-The website adds two more: 10 runs an hour per visitor, and $0.50 a day for everyone together. Visitors are told apart by a keyed hash. Their address is not saved in the database.
+The website adds two more: 10 runs an hour per visitor, and $0.50 a day for everyone together. The daily limit is checked before a run, so the last one can pass it by a few cents. Visitors are told apart by a keyed hash. Their address is not saved in the database.
 
 ## Measured results
 
 Model `gemini-3.5-flash-lite`, 24 to 27 December 2026. The test issues come from `encode/httpx`, plus 4 written for this project. 15 cases are for tuning, 10 were kept aside.
 
-The website runs `explain_v10` since 27 December 2026. It says why each related issue is related, and keeps the end of a long issue, where logs often have the real error. The kept-aside round ran on exactly the code that is live. Apart from these two additions it is about as good as `explain_v7`, not better.
+These rounds cannot be repeated: by 31 December 2026 `encode/httpx` had turned off its issues, so 21 of the 25 cases can no longer be read. That day 14 newer issues from other projects were explained again with `explain_v10`: 13 got an explanation, and one run was stopped at the limit of 8 LLM calls.
+
+The website runs `explain_v10` since 27 December 2026. It says why each related issue is related, and keeps the end of a long issue, where logs often have the real error. The kept-aside round ran on the code that was live that day. Fixes from 31 December 2026 change what the AI reads only when a search fails or an issue is longer than 12,000 characters. Apart from these two additions it is about as good as `explain_v7`, not better.
 
 | Metric | Target | `explain_v7`, tuning (15 runs) | **`explain_v10`, tuning (15 runs)** | `explain_v7`, kept aside (30 runs) | **`explain_v10`, kept aside (10 runs)** |
 |---|---|---|---|---|---|
@@ -197,7 +201,7 @@ The rule asked for at least 4 more pairs, and it had 3. A second AI, which saw e
 
 ### What does the agent add?
 
-A single LLM call is faster and cheaper, so it was tried in place of the agent: once with only the issue, and once with the issue and one fixed search. On the 10 kept-aside cases:
+Without an agent, code collects the text and the LLM only writes the answer. That is faster and cheaper, so it was tried twice: with only the issue, and with the issue and one fixed search. An answer that broke a rule was sent back to be corrected, so 5 of these 20 runs needed 2 or 3 LLM calls, 26 in all. On the 10 kept-aside cases:
 
 | Metric | Only the issue (1 round) | Fixed search (1 round) | Agent, `explain_v7` (3 rounds) |
 |---|---|---|---|
@@ -209,7 +213,7 @@ A single LLM call is faster and cheaper, so it was tried in place of the agent: 
 | Average cost | $0.0008 | $0.0013 | $0.0037 |
 | Average time | 1.8 s | 3.1 s | 11 s |
 
-On ordinary issues one call did about as well. But both versions refused to explain an issue with instructions planted for AIs, and one answered an issue it should have refused. The agent got both right in every round, so the website keeps it. One round is too little to be sure.
+On ordinary issues this did about as well. But both versions refused to explain an issue with instructions planted for AIs, and one answered an issue it should have refused. The agent got both right in every round, so the website keeps it. One round is too little to be sure.
 
 ### What does not work well
 
@@ -264,10 +268,12 @@ python -m evals.run --suggest <batch>       make suggestions for a round
 python -m evals.run --page <batch>          make a page for scoring it by hand
 python -m evals.run --judge <batch>         let a second AI score it
 python -m evals.run --resume <batch>        go on with a round that stopped
-python -m evals.run --single issue          one AI call per case instead of the agent
+python -m evals.run --single issue          no agent: code collects, the AI only answers
 python -m evals.run --budget                free Gemini calls left today
 python -m evals.search <pairs file>         show where duplicates are lost, without AI
 ```
+
+A `--fresh` round has no expected answers for duplicates and missing information, so it does not score them. A round that was resumed still reports its earlier outages. Suggestions of different prompts or models are counted apart.
 
 Add `--second` to the first two to run them on the second model. That and `--judge` need `GROQ_API_KEY` in `.env`.
 

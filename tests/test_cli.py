@@ -29,8 +29,8 @@ def test_says_when_something_is_not_known(terminal, capsys):
     answer = explanation(expected=None, affected_area=None, missing_info=[])
     terminal(LINK, replies=[READ, [answer]])
     out = capsys.readouterr().out
-    assert "Expected: not stated" in out and "Affected area: unclear" in out
-    assert "Missing information: none" in out and "Related issues: none found" in out
+    assert "Expected: not covered" in out and "Affected area: not covered" in out
+    assert "Missing information: none noticed" in out and "Related issues: none found" in out
 
 
 def test_duplicate_is_shown_with_a_link(terminal, capsys):

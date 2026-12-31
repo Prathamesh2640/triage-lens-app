@@ -22,3 +22,12 @@ jobs:
       - run: ruff check .
       - run: ruff format --check .
       - run: pytest
+      # The site runs on Postgres, which is already installed on this machine.
+      - name: Test the queries on Postgres
+        env:
+          TEST_POSTGRES_URL: postgresql://triage:test@localhost/triage_test
+        run: |
+          sudo systemctl start postgresql
+          sudo -u postgres psql -c "create role triage login superuser password 'test'"
+          sudo -u postgres createdb -O triage triage_test
+          pytest tests/test_db.py tests/test_suggest.py tests/test_guards.py tests/test_web.py

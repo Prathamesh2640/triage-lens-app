@@ -15,6 +15,8 @@ from app.tools import READ_TOOLS, untrusted
 
 log = logging.getLogger(__name__)
 
+UNKNOWN_SCORER = "someone not recorded"  # Never guess that it was a person.
+
 MAX_MESSAGE = 15_000  # Characters. The daily quota of the judge is small.
 MAX_ISSUE = 6_300  # Characters. The agent itself reads up to 12,000.
 MAX_ANSWER = 3_500  # For the explanation, and for the suggestion. Real ones are far shorter.
@@ -173,7 +175,7 @@ def agreement_lines(judged: dict, existing: dict) -> list[str]:
     def same(pairs: list[tuple[dict, dict]], key: str) -> str:
         return f"same {sum(new[key] == old[key] for new, old in pairs)}/{len(pairs)}"
 
-    who = existing.get("scored_by", "one person")
+    who = existing.get("scored_by", UNKNOWN_SCORER)
     lines = [f"Compared with the scores given by {who}."]
     if "not a person" in who:
         lines.append("So this shows how often two AIs agree, not how often the judge is right.")

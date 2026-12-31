@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import Callable
-from typing import Literal
+from typing import Any, Literal
 
 import httpx
 from agno.tools.function import Function
@@ -94,7 +94,7 @@ def _clean_source(source: str, reads: list[dict]) -> str:
     return shown
 
 
-def _without_unknown_links(value, reads: list[dict]):
+def _without_unknown_links(value: Any, reads: list[dict]) -> Any:
     """Remove links that no tool returned, from a text or from every text in a result."""
     known = {link.rstrip("/") for step in reads for link in LINK.findall(step["result"])}
 
@@ -108,7 +108,7 @@ def _without_unknown_links(value, reads: list[dict]):
             return "[link removed]"
         return match[0]
 
-    def clean(value):
+    def clean(value: Any) -> Any:
         if isinstance(value, dict):
             return {key: clean(item) for key, item in value.items()}
         if isinstance(value, list):
@@ -164,7 +164,14 @@ def make_tools(run: dict, client: httpx.Client) -> list[Function]:
                 )
             except github.GitHubError:
                 similar = ""  # The search below reports it, if GitHub is really down.
-        found = github.search_issues(client, repo, query, target, before)
+        same = github.clean_query(query).lower() == github.clean_query(by_title).lower()
+        found = similar if same else ""  # GitHub ignores upper and lower case.
+        try:
+            found = found or github.search_issues(client, repo, query, target, before)
+        except github.GitHubError as error:
+            if not FOUND.search(similar):
+                raise
+            found = f"This search failed. {error}"
         if FOUND.search(similar):
             found = _without_known(found, similar) or "Nothing else."
             found = f"By the title of this issue:\n{similar}\n\nBy your words:\n{found}"

@@ -38,3 +38,12 @@ def test_vercel_installs_the_packages_from_requirements_txt():
     root = Path(__file__).parent.parent
     hidden = root / ".vercelignore"
     assert hidden.exists() and "pyproject.toml" in hidden.read_text(encoding="utf-8").split()
+
+
+def test_the_website_installs_no_package_that_only_the_evals_use():
+    root = Path(__file__).parent.parent
+    live, all_of_it = (
+        (root / name).read_text(encoding="utf-8")
+        for name in ("requirements.txt", "requirements-dev.txt")
+    )
+    assert "openai==" not in live and "openai==" in all_of_it

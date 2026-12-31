@@ -44,6 +44,16 @@ def test_an_issue_found_twice_is_listed_once(client):
     assert found.count("#2 [closed]") == 1
 
 
+def test_the_same_words_are_not_searched_twice(github, client):
+    same = ("search_issues", {"query": "crash on: LOGIN"})
+    [found] = results(play(client, [READ], [same]))
+    assert len(queries(github)) == 1
+    # The LLM reads exactly what it read when both searches were sent.
+    assert "#2 [closed]" in found and "By your words:\nNothing else." in found
+    github.found = []
+    assert "No issues found." in results(play(client, [READ], [same]))[0]
+
+
 def test_a_failed_title_search_does_not_hide_the_other_results(github, client):
     real, calls = github.handle, []
 
@@ -80,3 +90,21 @@ def test_a_link_that_is_cut_early_is_dropped(github, client):
     comment = "<!--" + "x" * (gh.MAX_BODY - 27) + "-->"
     github.found = [issue_json(2, body=f"{comment} See https://example.com/page")]
     assert "example" not in gh.search_issues(client, REPO, "login", exclude=1)
+
+
+def test_a_failed_search_does_not_hide_what_the_title_found(github, client):
+    real = github.handle
+
+    def handle(request):
+        if "login" in request.url.params.get("q", "").split():
+            return gh.httpx.Response(503)
+        return real(request)
+
+    github.issues[1] = issue_json(1, title="Crash at start")
+    transport = gh.httpx.MockTransport(handle)
+    with gh.httpx.Client(transport=transport, base_url="https://api.github.com") as fake:
+        [found] = results(play(fake, [READ], [SEARCH]))
+        assert "#2 [closed]" in found and "This search failed. GitHub is unavailable." in found
+        github.found = []
+        [found] = results(play(fake, [READ], [SEARCH]))  # Nothing to keep, so it is an error.
+    assert found == "GitHub is unavailable. Do not retry this call."

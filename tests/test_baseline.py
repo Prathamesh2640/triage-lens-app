@@ -1,4 +1,6 @@
-"""The single-call baselines: code reads, the LLM only answers."""
+"""The baselines without an agent: code reads, the LLM only answers."""
+
+import hashlib
 
 import pytest
 from conftest import REPO, explanation, issue_json
@@ -40,6 +42,12 @@ def test_the_fixed_way_opens_every_result_that_it_shows(github, client):
     assert names(run) == ["get_issue", "search_issues", *["get_issue"] * 5, "submit_explanation"]
     text = sent[0]["messages"][1].content
     assert "Similar issue #6" in text and "#7" not in text and "with get_issue" not in text
+
+
+def test_a_refused_answer_is_corrected_in_a_second_call(client):
+    model = script([explanation(summary="")], [explanation()])
+    run = baseline.explain(REPO, 1, model, client, None, "issue")
+    assert (run["status"], run["llm_calls"]) == ("done", 2)
 
 
 def test_the_fixed_way_searches_once(github, client):
@@ -90,3 +98,12 @@ def test_a_baseline_round_can_be_run_and_resumed(folder, client, capsys):  # noq
 def test_single_works_only_when_running_the_cases(folder):  # noqa: F811
     with pytest.raises(SystemExit):
         evals.main(["--show", "x", "--single", "issue"])
+
+
+@pytest.mark.parametrize(
+    ("way", "known"), [("issue", "eb83ccc22a4979d4"), ("fixed", "732a1ab5f32d1709")]
+)
+def test_a_changed_prompt_does_not_keep_its_old_version(way, known):
+    """These prompts are cut out of the agent's, so a new wording there changes them unseen."""
+    found = hashlib.sha256(baseline._prompt(way).encode()).hexdigest()[:16]
+    assert found == known, f"Read the new prompt, then raise {baseline.VERSIONS[way]} and this."

@@ -7,6 +7,8 @@ import logging
 import os
 import secrets
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -105,7 +107,19 @@ def visitor_of(request: Request) -> str:
     return hmac.new(key, address.encode(), hashlib.sha256).hexdigest()
 
 
-def check_budget(request: Request) -> None:
+@contextmanager
+def counted(request: Request) -> Iterator[None]:
+    """Count this click as a run, but not if it turns out that nothing was started."""
+    visit = check_budget(request)
+    try:
+        yield
+    except (HTTPException, agent.CannotSuggest):  # A run that started never raises these.
+        db.drop_visit(visit)
+        raise
+
+
+def check_budget(request: Request) -> int:
+    """Return the ID of the visit it saved."""
     now = time.time()
     if db.cost_since(now - 86400) + MAX_COST_USD > DAILY_COST_USD:
         raise HTTPException(429, "The site has reached its daily limit. Try again tomorrow.")
@@ -120,6 +134,7 @@ def check_budget(request: Request) -> None:
     if db.cost_since(now - 86400) + started * MAX_COST_USD > DAILY_COST_USD:
         db.drop_visit(visit)
         raise HTTPException(429, "The site is busy. Try again in a few minutes.")
+    return visit
 
 
 def connect() -> tuple[Model, httpx.Client]:
@@ -153,15 +168,16 @@ def view(run_id: str) -> dict:
         )
     kept = {key: run[key] for key in ("id", "mode", "repo", "issue_number", "status")}
     result = run["result"] if run["status"] == "done" else None
-    known = agent.titles(run) if result else {}
+    steps = db.get_steps(run_id) if result else []
+    known = agent.titles(steps)
     if result and run["mode"] == "explain":
         # GitHub's own line, after our mark and the title. The text below it is a stranger's.
-        kept["closed"] = agent.issue_text(run).split("\n")[2] == "State: closed"
+        kept["closed"] = agent.issue_text(run, steps).split("\n")[2] == "State: closed"
         named = [*result["related"], result["duplicate_of"]]
     else:
         named = [source.removeprefix("#") for source in (result or {}).get("sources", [])]
         if result:  # A suggestion may name what the explanation before it had read.
-            known = agent.titles({"id": run["parent_run_id"]}) | known
+            known = agent.titles(db.get_steps(run["parent_run_id"])) | known
     if run["mode"] == "explain":
         kept |= {"title": known.get(str(run["issue_number"])), "made_at": run["created_at"]}
     kept["titles"] = {str(n): known[str(n)] for n in named if str(n) in known}
@@ -181,10 +197,11 @@ def start_run(click: NewRun, request: Request) -> dict:
     saved = db.get_explanation(*issue, agent.EXPLAIN_VERSION, time.time() - REUSE_SECONDS)
     if saved:
         return view(saved["id"])
-    check_budget(request)
-    model, client = connect()
-    with client:
-        return view(agent.explain(*issue, model, client)["id"])
+    with counted(request):
+        model, client = connect()
+        with client:
+            run = agent.explain(*issue, model, client)
+    return view(run["id"])
 
 
 @app.post("/api/runs/{run_id}/suggestion")
@@ -195,12 +212,13 @@ def start_suggestion(run_id: RunId, click: Click, request: Request) -> dict:
         return view(saved["id"])
     try:
         agent.finished_explanation(run_id)
-        check_budget(request)
-        model, client = connect()
-        with client:
-            return view(agent.suggest(run_id, model, client)["id"])
+        with counted(request):
+            model, client = connect()
+            with client:
+                run = agent.suggest(run_id, model, client)
     except agent.CannotSuggest as error:
         raise HTTPException(409, str(error)) from error
+    return view(run["id"])
 
 
 @app.get("/api/runs/{run_id}")

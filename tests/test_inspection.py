@@ -2,6 +2,7 @@
 
 import base64
 import logging
+import sys
 
 import httpx
 import pytest
@@ -113,6 +114,20 @@ def test_a_step_that_cannot_be_saved_ends_the_run(client, monkeypatch, kind):
     run = agent.explain(REPO, 1, model, client)
     assert (run["status"], run["stop_reason"]) == ("error", "crash")
     assert "database" not in str([m.content for m in seen]) + run["result"]["message"]
+
+
+def test_an_answer_whose_step_cannot_be_saved_is_not_shown_as_done(client, monkeypatch):
+    real = db.add_step
+
+    def broken(run_id, **fields):
+        if fields["name"] == "submit_explanation":
+            raise RuntimeError("database is locked")
+        real(run_id, **fields)
+
+    monkeypatch.setattr(db, "add_step", broken)
+    run = explain(client, [READ], [explanation(), explanation()])
+    assert (run["status"], run["stop_reason"]) == ("error", "crash")
+    assert run["result"] == {"message": "Something went wrong. Try again later."}
 
 
 def test_a_suggestion_that_was_given_up_is_not_shown_as_done(client, monkeypatch):
@@ -369,6 +384,18 @@ def test_an_invented_tool_name_cannot_fake_trace_lines(client, capsys, monkeypat
 def test_log_lines_hold_no_control_codes():
     record = logging.LogRecord("a", 40, "f", 1, "bad \x1b[2J %s", ("a\nb",), None)
     assert cli.clean_log(record) and record.getMessage() == "bad [2J a b"
+
+
+def test_the_text_of_an_error_cannot_fake_a_log_line():
+    try:
+        raise ValueError("bad\n2026-12-24 FAKE \x1b[31mLINE")
+    except ValueError:
+        record = logging.LogRecord("a", 40, "f", 1, "It failed", (), sys.exc_info())
+    assert cli.clean_log(record)
+    first, *others = logging.Formatter("%(asctime)s %(message)s").format(record).split("\n")
+    assert first.endswith("It failed") and "Traceback" in others[0]
+    assert any("FAKE" in line for line in others) and "\x1b" not in "".join(others)
+    assert all(line.startswith("  | ") for line in others)
 
 
 # Found when the fixes themselves were checked.

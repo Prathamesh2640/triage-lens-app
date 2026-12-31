@@ -1,6 +1,7 @@
 """Fakes shared by the tests: a pretend GitHub that records every request."""
 
 import base64
+import os
 
 import httpx
 import pytest
@@ -83,10 +84,19 @@ def client(github):
 
 @pytest.fixture(autouse=True)
 def database(tmp_path):
+    if url := os.getenv("TEST_POSTGRES_URL"):  # Set by CI. The site itself runs on Postgres.
+        assert url.endswith("/triage_test"), "Every table of this database is deleted."
+        db.connect(url)
+        db.metadata.drop_all(db.engine)
+        db.connect(url)
+        yield
+        db.engine.dispose()
+        return
     db.connect(f"sqlite:///{tmp_path / 'test.db'}")
     # Test data may be lost in a power cut, so do not wait for the disk. Much faster.
     sa.event.listen(db.engine, "connect", lambda raw, _: raw.execute("PRAGMA synchronous=OFF"))
     db.engine.dispose()
+    yield
 
 
 @pytest.fixture(autouse=True)

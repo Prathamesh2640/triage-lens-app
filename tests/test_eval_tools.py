@@ -204,7 +204,7 @@ def test_saved_suggestions_need_no_key_and_old_ones_do_not_count(folder, monkeyp
     monkeypatch.setattr(agent, "SUGGEST_VERSION", "suggest_next")
     evals.main(["--suggest", batch])
     out = capsys.readouterr().out
-    assert "not counted" in out and old in out and "done" not in out
+    assert "counted apart" in out and old in out and "done" not in out
 
 
 def test_suggestions_of_another_model_do_not_count(folder, capsys):
@@ -214,7 +214,7 @@ def test_suggestions_of_another_model_do_not_count(folder, capsys):
     capsys.readouterr()
     evals.main(["--suggest", batch])  # Saved with the scripted model, and Gemini is asked for.
     out = capsys.readouterr().out
-    assert "not counted" in out and "scripted" in out
+    assert "counted apart" in out and "scripted" in out
 
 
 def test_a_round_is_not_continued_with_another_prompt(folder, monkeypatch, capsys):
@@ -278,3 +278,69 @@ def test_new_issues_are_a_round_of_their_own(folder, monkeypatch):
     monkeypatch.setattr(evals, "run_cases", lambda *words: chosen.append(words))
     evals.main(["--fresh"])
     assert chosen == [("fresh", False, None)]
+
+
+def test_new_issues_have_no_known_answer_to_score(folder, capsys):
+    (folder / "cases.json").write_text(json.dumps([CASE | {"set": "fresh"}]), encoding="utf-8")
+    evals.main(["--fresh"])
+    out = capsys.readouterr().out
+    for name in ("Duplicate recall", "False duplicates", "Missing-info accuracy"):
+        assert f"{name:<27}not measured" in out
+    assert "Duplicates claimed         0% (0/1)" in out and "missing info" not in out
+
+
+def test_a_round_with_answers_is_scored_as_before(folder, capsys):
+    evals.main([])
+    out = capsys.readouterr().out
+    assert "False duplicates           0% (0/1)" in out and "Duplicates claimed" not in out
+    assert "Missing-info accuracy      100% (1/1)" in out
+
+
+def test_an_outage_stays_in_the_report_after_the_case_was_run_again(folder, github, capsys):
+    github.down = True
+    evals.main([])
+    out = capsys.readouterr().out
+    batch = out.split()[1]
+    assert "not counted above: 1" in out and "run again" not in out
+    github.down = False
+    evals.main(["--resume", batch])
+    out = capsys.readouterr().out
+    assert "not counted above: 0\nEarlier outages, run again since: 1" in out
+    assert "1 cases" in out and "Type accuracy              100% (1/1)" in out
+
+
+def test_suggestions_of_different_versions_are_never_added_up(client, monkeypatch):
+    rows, marks = [], {}
+    for version, useful in (("suggest_a", True), ("suggest_b", False)):
+        monkeypatch.setattr(agent, "SUGGEST_VERSION", version)
+        rows.append(scored(client, [READ], [SEARCH], [explanation()]))
+        idea = agent.suggest(rows[-1]["run_id"], script([("submit_suggestion", IDEA)]), client)
+        marks[idea["id"]] = {"useful": useful}
+    scores = {"explanations": {}, "suggestions": marks}
+    text = evals.hand_report(evals.scores_of_batch(scores, rows))
+    assert "Useful suggestions         100% (1/1)  suggest_a, scripted" in text
+    assert "Useful suggestions         0% (0/1)  suggest_b, scripted" in text
+
+
+@pytest.mark.parametrize("command", [[], ["--stress"]])
+def test_an_eval_that_breaks_off_leaves_nothing_for_visitors(folder, monkeypatch, command):
+    (folder / "stress.json").write_text(
+        json.dumps([{"id": "s", "title": "T", "body": "B", "break": []}]), encoding="utf-8"
+    )
+    monkeypatch.setattr(evals, "score", lambda *a: 1 / 0)
+    monkeypatch.setattr(evals, "pause", lambda *a: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        evals.main(command)
+    assert db.get_explanation(REPO, 1, agent.EXPLAIN_VERSION, 0) is None
+
+
+def test_a_forced_failure_run_is_never_shown_to_visitors(folder):
+    case = {"id": "s", "title": "T", "body": "B", "break": []}
+    (folder / "stress.json").write_text(json.dumps([case]), encoding="utf-8")
+    evals.main(["--stress"])
+    with db.engine.connect() as connection:
+        [run] = connection.execute(db.runs.select()).mappings()
+    assert run["status"] == "done"
+    assert db.get_explanation(REPO, 1, agent.EXPLAIN_VERSION, 0) is None
+    with pytest.raises(SystemExit, match="No batch"):
+        evals.main(["--show", agent.UNSCORED])

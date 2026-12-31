@@ -192,10 +192,12 @@ def test_agreement_counts_only_what_both_scored():
     assert "a:" not in text and "new" not in text and "old" not in text
 
 
-def test_agreement_says_when_a_person_scored_or_nothing_matches():
+def test_agreement_does_not_guess_who_scored():
     row = {"a": (2, 2, 0, 0, 3)}
     text = "\n".join(judge.agreement_lines(scores(row, {}), scores(row, {})))
-    assert "one person" in text and "two AIs" not in text
+    assert (
+        "given by someone not recorded." in text and "person" not in text and "two AIs" not in text
+    )
     assert "Useful suggestions         not measured" in text and "They disagree on none" in text
     text = "\n".join(judge.agreement_lines(scores(row, {}), scores({}, {})))
     assert "No explanation was scored by both" in text

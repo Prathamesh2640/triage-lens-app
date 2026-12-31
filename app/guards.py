@@ -115,20 +115,19 @@ def guard_model(model: Model, run: dict, tool_names: set[str] | None = None) -> 
         except Exception as error:
             log.exception("LLM call failed")
             message = "The AI is not available right now. Please try again later."
-            if getattr(error, "status_code", None) == 429:
+            code = getattr(error, "status_code", None)
+            if code == 429:
                 message = "The AI is too busy right now. Please try again later."
             ms = round((time.monotonic() - start) * 1000)
             malformed = isinstance(error, RetryableModelProviderError)
             # Timeouts arrive as 502, or 504 from Google itself. Google may charge for them all, but
             # we never see the counts.
-            cost = (
-                unknown if malformed or getattr(error, "status_code", None) in (502, 504) else 0.0
-            )
+            cost = unknown if malformed or code in (502, 504) else 0.0
             db.add_step(run["id"], **step, result=message, is_error=True, ms=ms, cost_usd=cost)
             if malformed:  # Agno asks once more, through this same guard.
                 run["bad_reply"] = True
                 raise
-            if may_retry and _is_outage(error) and error.status_code != 429:
+            if may_retry and _is_outage(error) and code != 429:
                 time.sleep(RETRY_SECONDS)
                 if not _limit_reached(run):
                     return guarded_invoke(*args, may_retry=False, **kwargs)
@@ -190,8 +189,7 @@ def _tool_limit_reached(run: dict, is_final: bool) -> str | None:
     """The limits before each LLM call cannot see many tool calls inside one reply."""
     if _is_late(run) and not is_final:  # A finished answer is kept, even if a little late.
         return "time"
-    calls = [step for step in db.get_steps(run["id"]) if step["kind"] != "llm"]
-    used = sum((step["name"] in FINAL_TOOLS) == is_final for step in calls)
+    used = db.count_tool_calls(run["id"], FINAL_TOOLS, is_final)
     return "max_calls" if used >= (MAX_TOOL_CALLS if run["guards_on"] else HARD_CEILING) else None
 
 
@@ -258,6 +256,7 @@ def guard_tools(run: dict) -> Callable:
             raise
         except Exception as error:  # Agno would show the LLM our error and carry on.
             log.exception("A step could not be saved")
+            run["ended"] = False  # An accepted answer without its step does not count either.
             end_run(run, "error", "crash", {"message": "Something went wrong. Try again later."})
             raise StopAgentRun("The run has ended.") from error
 

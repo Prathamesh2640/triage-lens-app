@@ -210,3 +210,22 @@ def test_a_refused_source_can_be_corrected_in_the_same_run(parent, client):
     run = agent.suggest(parent["id"], script(*replies), client)
     assert run["status"] == "done" and run["result"]["sources"] == ["#1"]
     assert run["llm_calls"] == 2 and db.get_suggestion(parent["id"])["id"] == run["id"]
+
+
+def test_a_failed_preparation_leaves_no_running_suggestion(parent, client, monkeypatch):
+    def broken(run_id):
+        raise RuntimeError("database is gone")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "get_steps", broken)
+        with pytest.raises(RuntimeError):
+            agent.suggest(parent["id"], script([suggestion()]), client)
+    assert agent.suggest(parent["id"], script([suggestion()]), client)["status"] == "done"
+
+
+def test_only_a_stuck_suggestion_is_given_up(parent, client, monkeypatch):
+    judge = child(parent, mode="judge")
+    later = time.time() + guards.STUCK_SECONDS + 1
+    monkeypatch.setattr(db.time, "time", lambda: later)
+    agent.suggest(parent["id"], script([suggestion()]), client)
+    assert db.get_run(judge["id"])["status"] == "running"

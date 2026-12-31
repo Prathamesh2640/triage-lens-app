@@ -1,5 +1,7 @@
 """Baselines for the agent: code decides what is read, and the LLM only writes the answer.
 
+An answer that breaks a rule is sent back, so a run can need more than one LLM call.
+
 issue: the LLM sees the issue alone. It cannot know of a duplicate that the issue does not name.
 fixed: the LLM also sees a search for the title, with every result in full.
 """

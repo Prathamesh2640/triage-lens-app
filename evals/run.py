@@ -16,7 +16,7 @@ from app import agent, cli, db, guards
 from app.github import parse_issue_link
 from app.models import JUDGE_MODEL_ID, MODEL_ID, SECOND_MODEL_ID
 from evals import baseline, budget
-from evals.judge import agreement_lines, judge_run
+from evals.judge import UNKNOWN_SCORER, agreement_lines, judge_run
 from evals.scoring import write_page
 from evals.trajectory import broken_rules, repeats, was_outage
 
@@ -26,6 +26,8 @@ CALLS_PER_MINUTE = 12  # Gemini's free tier allows 15.
 # GitHub allows 10. After that, our code falls back to a weaker search without saying so.
 SEARCHES_PER_MINUTE = 8
 GROQ_TOKENS_PER_MINUTE = 8000  # Its free tier. Also 100 calls a day for each model.
+# New issues have placeholders instead of answers for these, so they cannot be right or wrong.
+NO_ANSWERS = {"is_duplicate": None, "duplicate_ok": None, "missing_ok": None}
 DEMO_REPO = "/triage-lens-demo/"  # Deleted. Its 4 issues are kept in demo_issues.json.
 
 
@@ -112,7 +114,7 @@ def run_case(
     if way:
         run_id = baseline.explain(*link, model, client, case["created"], way)["id"]
     else:
-        run_id = agent.explain(*link, model, client, before=case["created"])["id"]
+        run_id = agent.explain(*link, model, client, before=case["created"], for_eval=True)["id"]
     row = score(case, db.get_run(run_id) or {}, db.get_steps(run_id))
     row["ms"] = max(0, row["ms"] - getattr(model, "waited_ms", 0))
     db.add_eval_result(batch, case["id"], run_id, row)
@@ -139,12 +141,15 @@ def metric_lines(rows: list[dict]) -> list[str]:
     typed = [row for row in ran if row["type_ok"] is not None]
     asked = [row for row in ran if row["missing_ok"] is not None]
     copies = [row for row in ran if row["is_duplicate"]]
-    others = [row for row in ran if not row["is_duplicate"]]
+    others = [row for row in ran if row["is_duplicate"] is False]
+    unknown = [row for row in ran if row["is_duplicate"] is None]
+    claimed = sum(row["claimed_duplicate"] for row in unknown)
     calls = sum(row["calls"] for row in ran)
     return [
         _line("Type accuracy", sum(row["type_ok"] for row in typed), len(typed)),
         _line("Duplicate recall", sum(row["duplicate_ok"] for row in copies), len(copies)),
         _line("False duplicates", sum(row["claimed_duplicate"] for row in others), len(others)),
+        *([_line("Duplicates claimed", claimed, len(unknown))] if unknown else []),
         _line("Missing-info accuracy", sum(row["missing_ok"] for row in asked), len(asked)),
         _line("Answer decision accuracy", sum(row["answer_ok"] for row in ran), len(ran)),
         _line("Tool call accuracy", sum(row["good_calls"] for row in ran), calls),
@@ -175,11 +180,13 @@ def problems(rows: list[dict]) -> list[dict]:
     return found
 
 
-def report(rows: list[dict]) -> str:
+def report(rows: list[dict], earlier: int = 0) -> str:
+    """Earlier outages belong to attempts that a later one replaced."""
     return "\n".join(
         [
             *metric_lines(rows),
             f"\nOutages, not counted above: {sum(row['outage'] for row in rows)}",
+            *([f"Earlier outages, run again since: {earlier}"] if earlier else []),
             "\nCases with a problem:",
             *(f"  {bad['case']:<12} {bad['run']}  {bad['problem']}" for bad in problems(rows)),
         ]
@@ -189,15 +196,20 @@ def report(rows: list[dict]) -> str:
 def scores_of_batch(scores: dict, rows: list[dict]) -> dict:
     """Keep only the hand scores of these runs, and of the suggestions made from them."""
     ids = {row["run_id"] for row in rows}
-    parents = {key: (db.get_run(key) or {}).get("parent_run_id") for key in scores["suggestions"]}
+    ideas = {key: db.get_run(key) or {} for key in scores["suggestions"]}
+    ideas = {key: run for key, run in ideas.items() if run.get("parent_run_id") in ids}
     return scores | {
+        "made_with": {k: f"{run['prompt_version']}, {run['model']}" for k, run in ideas.items()},
         "explanations": {key: row for key, row in scores["explanations"].items() if key in ids},
-        "suggestions": {k: row for k, row in scores["suggestions"].items() if parents[k] in ids},
+        "suggestions": {k: row for k, row in scores["suggestions"].items() if k in ideas},
     }
 
 
 def hand_lines(scores: dict) -> list[str]:
-    read, ideas = list(scores["explanations"].values()), list(scores["suggestions"].values())
+    read = list(scores["explanations"].values())
+    ideas: dict[str, list[bool]] = {}  # Another prompt or model is another measurement.
+    for key, row in scores["suggestions"].items():
+        ideas.setdefault(scores.get("made_with", {}).get(key, ""), []).append(row["useful"])
     found, expected = (sum(row[key] for row in read) for key in ("facts", "expected"))
     clarity = "not measured"
     if read:
@@ -207,12 +219,15 @@ def hand_lines(scores: dict) -> list[str]:
         _line("Unsupported claims", sum(row["unsupported"] for row in read), len(read)),
         _line("Advice leaks", sum(row["advice"] for row in read), len(read)),
         f"{'Clarity (1 to 3)':<27}{clarity}",
-        _line("Useful suggestions", sum(row["useful"] for row in ideas), len(ideas)),
+        *(
+            f"{_line('Useful suggestions', sum(useful), len(useful))}  {made}".rstrip()
+            for made, useful in sorted((ideas or {"": []}).items())
+        ),
     ]
 
 
 def scorer(scores: dict) -> str:
-    return scores.get("scored_by", "one person")
+    return scores.get("scored_by", UNKNOWN_SCORER)
 
 
 def hand_report(scores: dict) -> str:
@@ -264,7 +279,7 @@ def run_stress(guards_on: bool) -> None:
             break
         started, (model, _) = time.monotonic(), cli.connect()
         with broken_github(case) as client:
-            run = agent.explain("own/repo", 1, model, client, guards_on=guards_on)
+            run = agent.explain("own/repo", 1, model, client, guards_on=guards_on, for_eval=True)
         saved = db.get_run(run["id"]) or {}
         rows.append(saved)
         end = saved["stop_reason"] or saved["status"]
@@ -328,10 +343,12 @@ def run_missing(batch: str, second: bool, way: str | None, finished: set[str]) -
 
 def rows_of(batch: str) -> list[dict]:
     # A case that was run again counts once, with its newest result.
-    rows = {result["case_id"]: result["scores"] for result in db.get_eval_results(batch)}
+    results = db.get_eval_results(batch)
+    rows = {result["case_id"]: result["scores"] for result in results if result["scores"]}
     if not rows:
         raise SystemExit(f"No batch named {batch}.")
-    return list(rows.values())
+    unlabelled = batch.split("-")[0] == "fresh"
+    return [row | NO_ANSWERS if unlabelled else row for row in rows.values()]
 
 
 def suggest_for_batch(batch: str) -> None:
@@ -343,7 +360,7 @@ def suggest_for_batch(batch: str) -> None:
             if saved and saved["status"] == "done":  # Only one is ever made for an explanation.
                 old = f"{saved['prompt_version']}, {saved['model']}"
                 new = f"{agent.SUGGEST_VERSION}, {MODEL_ID}"
-                end = "done" if old == new else f"not counted: made with {old}, not {new}"
+                end = "done" if old == new else f"counted apart: made with {old}, not {new}"
                 print(f"{row['case_id']:<12} {end:<13} {saved['id']}", flush=True)
                 continue
             if not budget.enough():
@@ -385,8 +402,10 @@ def judge_batch(batch: str) -> None:
 def show_batch(batch: str) -> None:
     rows = rows_of(batch)
     run = db.get_run(rows[0]["run_id"]) or {}
+    attempts = [result["scores"] for result in db.get_eval_results(batch)]
+    earlier = sum(row["outage"] for row in attempts) - sum(row["outage"] for row in rows)
     title = f"Batch {batch}, {run['prompt_version']}, {run['model']}, {len(rows)} cases"
-    print(f"{title}\n{report(rows)}")
+    print(f"{title}\n{report(rows, earlier)}")
     if (FOLDER / "scores.json").exists():
         print(hand_report(scores_of_batch(load("scores.json"), rows)))
 
@@ -407,7 +426,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--single",
         choices=list(baseline.VERSIONS),
-        help="one LLM call instead of the agent: only the issue, or with a fixed search",
+        help="no agent: the LLM only answers, from the issue alone or with a fixed search",
     )
     parser.add_argument("--guards", choices=["on", "off"], help="only with --stress")
     options = parser.parse_args(argv)

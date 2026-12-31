@@ -37,6 +37,6 @@ DATA.forEach((d,i)=>{
 save();
 document.querySelector("button").onclick=()=>{const n=need.filter(i=>!(i in saved));if(n.length){left.textContent=n.length+" answers left. Jumping to the first.";document.getElementsByName(n[0])[0].focus();return}
  const marks=(c,s)=>Object.fromEntries(Object.keys(QUESTIONS).map(q=>[q,saved[c+":"+s+":"+q]]));
- const o={id:"__ID__",scored_by:"one person",pairs:Object.fromEntries(DATA.map(d=>[d.case,{A:marks(d.case,"A"),B:marks(d.case,"B"),better:saved[d.case+":better"]}]))};
+ const o={id:"__ID__",pairs:Object.fromEntries(DATA.map(d=>[d.case,{A:marks(d.case,"A"),B:marks(d.case,"B"),better:saved[d.case+":better"]}]))};
  el("a",{href:URL.createObjectURL(new Blob([JSON.stringify(o,null,1)],{type:"application/json"})),download:"compare_scores.json"}).click()};
 </script></html>

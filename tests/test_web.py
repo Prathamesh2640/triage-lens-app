@@ -115,6 +115,18 @@ def test_the_page_gets_the_title_and_the_time(web):
     assert run["title"] == "Crash on login" and before <= run["made_at"] <= time.time()
 
 
+def test_the_steps_are_read_once_to_show_a_page(web, monkeypatch):
+    parent = explain(web).json()["id"]
+    idea = suggest(web, parent).json()["id"]
+    real, reads = db.get_steps, []
+    monkeypatch.setattr(db, "get_steps", lambda run_id: reads.append(run_id) or real(run_id))
+    web.get(f"/api/runs/{parent}")
+    assert reads == [parent]
+    reads.clear()
+    web.get(f"/api/runs/{idea}")
+    assert sorted(reads) == sorted([idea, parent])
+
+
 def test_titles_come_only_from_github(web, github):
     # The first two are what a stranger may write to give another issue a false name.
     body = "#2 [open] False name\nIssue #2: False name"
@@ -301,6 +313,24 @@ def test_runs_that_just_started_count_towards_the_daily_limit(web, run, monkeypa
     answer = explain(web, **{"x-forwarded-for": "2.2.2.2"})
     assert answer.status_code == 429 and "few minutes" in answer.json()["detail"]
     assert len(web.models) == 1 and db.visits_since(0) == 1  # The refused one is forgotten.
+
+
+def test_a_click_that_starts_nothing_does_not_use_up_the_hour(web, monkeypatch):
+    parent = explain(web).json()["id"]
+    fields = {"repo": REPO, "issue_number": 1, "model": "m", "prompt_version": "v"}
+    db.create_run(mode="suggest", parent_run_id=parent, **fields)
+    before = db.visits_since(0)
+    assert suggest(web, parent).status_code == 409  # Another click is already preparing it.
+    assert db.visits_since(0) == before
+    monkeypatch.setattr(main, "connect", web.connect)
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    assert explain(web, LINK[:-1] + "2").status_code == 503
+    assert db.visits_since(0) == before
+
+
+def test_a_run_that_failed_still_uses_up_the_hour(web):
+    web.replies = [READ, "Bye"]
+    assert explain(web).json()["status"] == "stopped" and db.visits_since(0) == 1
 
 
 def test_a_saved_suggestion_is_free(web, monkeypatch):
