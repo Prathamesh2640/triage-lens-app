@@ -274,8 +274,7 @@ async function busy(button, status, text, work) {
   status.className = "";
   status.textContent = text;
   try {
-    await work();
-    status.textContent = "";
+    status.replaceChildren(await work() || "");
   } catch (error) {
     status.className = "bad";
     status.textContent = error.message;
@@ -427,11 +426,17 @@ function show(run) {
   $("result").scrollIntoView({block: "start"});
 }
 
+let opens = 0;  // Explanations opened by their link, to notice one that was opened while waiting.
 document.forms[0].onsubmit = event => {
   event.preventDefault();
+  const before = opens;
   busy(document.forms[0].querySelector("button"), $("status"), "Reading the issue. This usually takes 10 to 30 seconds.", async () => {
     $("result").replaceChildren(el("div", {className: "result card", ariaHidden: "true"}, el("div", {className: "wait"}, ...Array.from({length: 6}, () => el("div", {})))));
-    const run = await call("/api/runs", {link: $("link").value}).catch(error => { $("result").replaceChildren(); throw error; });
+    const run = await call("/api/runs", {link: $("link").value}).catch(error => {
+      if (opens === before) $("result").replaceChildren();
+      throw error;
+    });
+    if (opens !== before) return el("a", {href: "#" + run.id}, "The explanation you asked for is ready. Open it.");
     history.replaceState(null, "", "#" + run.id);
     show(run);
   });
@@ -439,6 +444,7 @@ document.forms[0].onsubmit = event => {
 async function open() {
   const asked = location.hash;
   if (!/^#[\w-]{16}$/.test(asked)) return;
+  opens++;
   $("status").className = $("status").textContent = "";
   try {
     const run = await call("/api/runs/" + asked.slice(1));

@@ -10,7 +10,7 @@ from agno.models.base import Model
 from dotenv import load_dotenv
 
 from app import agent, db
-from app.github import make_client, parse_issue_link
+from app.github import GitHubError, is_public, make_client, parse_issue_link
 from app.guards import without_hidden_characters
 from app.models import build_groq_model, build_model
 
@@ -146,7 +146,13 @@ def main(argv: list[str]) -> None:
                 raise SystemExit(
                     f"Use a link like https://github.com/owner/repo/issues/123\n\n{USAGE}"
                 )
-            show_run(agent.explain(*issue, *connect()))
+            model, client = connect()
+            try:  # What is saved here can be read on the website, if both use one database.
+                if not is_public(client, issue[0]):
+                    raise SystemExit("Only issues of public repos can be explained.")
+            except GitHubError as error:
+                raise SystemExit(str(error)) from error
+            show_run(agent.explain(*issue, model, client))
         case _:
             raise SystemExit(USAGE)
 

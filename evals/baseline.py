@@ -19,18 +19,11 @@ VERSIONS = {"issue": "single_issue_v1", "fixed": "single_fixed_v2"}
 
 def _prompt(way: str) -> str:
     """The agent's own prompt, with only the steps about using tools left out or changed."""
-    start, _, rest = agent.EXPLAIN_PROMPT.partition("1. Read the issue with get_issue.\n")
-    compare, _, rest = rest.partition("4. Use read_file only")
-    compare = compare[compare.index("Ask: would") :]
-    rest = rest[rest.index("5. Check what") :]
-    steps = "1. Read the issue you are given.\n"
+    steps = ["Read the issue you are given."]
     if way == "fixed":
-        steps += "2. Compare it with the similar issues you are given.\n   " + compare
-    last = 3 if way == "fixed" else 2
-    rest = rest.replace("5. Check", f"{last}. Check", 1).replace(
-        "6. Finish", f"{last + 1}. Finish", 1
-    )
-    return start + steps + rest
+        steps.append("Compare it with the similar issues you are given.\n   " + agent.COMPARE)
+    steps += [agent.FIND_GAPS, agent.FINISH]
+    return agent.EXPLAIN_START + agent.numbered(*steps) + agent.EXPLAIN_RULES
 
 
 def explain(
@@ -44,6 +37,7 @@ def explain(
         model=model.id,
         prompt_version=VERSIONS[way],
     )
+    db.add_eval_result(agent.UNSCORED, str(number), run["id"], {})
     run["before"] = before
     tools, call = {tool.name: tool for tool in make_tools(run, client)}, guard_tools(run)
 

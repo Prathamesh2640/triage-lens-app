@@ -158,3 +158,12 @@ def test_large_numbers_are_written_out():
     assert _spread("Cost per run", [0.00316], "USD").endswith(
         "0.00316 USD, 95th percentile 0.00316"
     )
+
+
+def test_a_case_without_answers_is_saved_without_a_verdict(client):
+    replies = [[READ], [SEARCH], [explanation()]]
+    run_case(CASE, script(*replies), client, "fresh-1")
+    [saved] = db.get_eval_results("fresh-1")
+    for key in ("is_duplicate", "duplicate_ok", "missing_ok"):
+        assert saved["scores"][key] is None
+    assert saved["scores"]["type_ok"] is True

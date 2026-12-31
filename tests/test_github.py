@@ -1,7 +1,10 @@
+import time
+
 import httpx
 import pytest
 from conftest import REPO, file_json, issue_json
 
+from app import github as gh
 from app.github import (
     GitHubError,
     describe,
@@ -178,3 +181,12 @@ def test_the_llm_is_told_when_something_was_cut(github, client):
 def test_path_below_a_file_does_not_return_that_file(client):
     with pytest.raises(GitHubError, match="does not exist"):
         read_file(client, REPO, "README.md/foo")
+
+
+@pytest.mark.parametrize("start", ["https://a", "www.", "http://", "https:"])
+def test_a_long_run_of_half_links_is_cut_quickly(start):
+    """Each start used to read the rest of the text again, so a stranger could keep us busy."""
+    text = (start * 30_000)[:30_000] + " end of the text"
+    began = time.perf_counter()
+    assert gh._shorten(text, 30_010) == text[:30_010]
+    assert time.perf_counter() - began < 1

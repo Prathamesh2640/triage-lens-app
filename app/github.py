@@ -22,6 +22,7 @@ CLOSED_AS = ("not_planned", "duplicate")
 ISSUE_LINK = re.compile(
     r"(?i:(?:https?://)?(?:www\.)?github\.com)/([\w-]+/[\w.-]+)/issues/([1-9]\d{0,8})/?(?:[?#].*)?"
 )
+LINK_START = re.compile(r"https?:|[a-z][a-z0-9+.-]{0,20}://|www\.", re.IGNORECASE)
 # Bug report forms start with these, and would fill the whole excerpt.
 TEMPLATE = re.compile(r"(?s:<!--.*?(?:-->|\Z))|^[ \t]*(?:[-*] \[[ xX]\]|#{1,6} ).*$", re.MULTILINE)
 
@@ -84,10 +85,12 @@ def _check(response: httpx.Response) -> None:
 def _shorten(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
-    # Half a link can lead to another site: example.com becomes example.co.
-    return re.sub(
-        r"(?:https?:|[a-z][a-z0-9+.-]{0,20}://|www\.)\S*$", "", text[:limit], flags=re.IGNORECASE
-    )
+    text = text[:limit]
+    # Half a link can lead to another site: example.com becomes example.co. Only the last word is
+    # searched: a pattern for the whole text took seconds on a text made for that.
+    word = "" if text[-1:].isspace() else text.split()[-1]
+    half = LINK_START.search(word)
+    return text[: len(text) - len(word) + half.start()] if half else text
 
 
 def _cut(text: str, limit: int) -> str:
@@ -118,6 +121,14 @@ def get_issue(client: httpx.Client, repo: str, number: int, before: str | None =
     if before and issue["created_at"][:10] >= before:
         raise GitHubError(f"Issue #{number} does not exist in this repo.")
     return issue
+
+
+def is_public(client: httpx.Client, repo: str) -> bool:
+    response = _get(client, f"/repos/{repo}")
+    if response.status_code == 404:
+        return False
+    _check(response)
+    return response.json().get("private") is False
 
 
 def closed_as(issue: dict) -> str | None:

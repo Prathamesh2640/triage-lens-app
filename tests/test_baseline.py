@@ -6,7 +6,8 @@ import pytest
 from conftest import REPO, explanation, issue_json
 from test_eval_tools import CASE, folder, script  # noqa: F401
 
-from app import db
+from app import agent, db
+from app.models import scripted_model
 from evals import baseline
 from evals import run as evals
 
@@ -48,6 +49,23 @@ def test_a_refused_answer_is_corrected_in_a_second_call(client):
     model = script([explanation(summary="")], [explanation()])
     run = baseline.explain(REPO, 1, model, client, None, "issue")
     assert (run["status"], run["llm_calls"]) == ("done", 2)
+
+
+def test_a_baseline_is_marked_as_an_eval_before_it_starts(client):
+    seen = []
+    model = scripted_model(lambda turn: seen.extend(db.get_eval_results(agent.UNSCORED)) or "bye")
+    run = baseline.explain(REPO, 1, model, client, None, "issue")
+    assert seen[0]["run_id"] == run["id"]
+
+
+def test_a_new_wording_of_the_agent_reaches_the_baselines(monkeypatch):
+    """They share whole steps, so no sentence has to stay as it is for the cutting to work."""
+    monkeypatch.setattr(agent, "COMPARE", "Look closely.")
+    monkeypatch.setattr(agent, "FIND_GAPS", "List the gaps.")
+    assert "1. Read the issue you are given.\n2. List the gaps.\n3. Finish" in baseline._prompt(
+        "issue"
+    )
+    assert "are given.\n   Look closely.\n3. List the gaps." in baseline._prompt("fixed")
 
 
 def test_the_fixed_way_searches_once(github, client):

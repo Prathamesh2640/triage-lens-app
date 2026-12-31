@@ -88,9 +88,9 @@ Gemini's free tier allowed 15 LLM requests per minute and 500 per day when this 
 | Time | 60 seconds, checked before each LLM call and each read |
 | Same read repeated | The 2nd returns the saved result, the 3rd stops the run |
 
-The agent can only read, and only from the repo in the link.
+The agent can only read, and only from the repo in the link. Before a run starts, code asks GitHub whether that repo is public, and refuses it if not, even if the token could read it.
 
-The website adds two more: 10 runs an hour per visitor, and $0.50 a day for everyone together. The daily limit is checked before a run, so the last one can pass it by a few cents. Visitors are told apart by a keyed hash. Their address is not saved in the database.
+The website adds two more: 10 runs an hour per visitor, and $0.50 a day for everyone together. The daily limit is checked before a run, so the last one can pass it by a few cents. A click that starts no run does not count. Visitors are told apart by a keyed hash. Their address is not saved in the database.
 
 ## Measured results
 

@@ -180,6 +180,7 @@ def test_a_part_the_ai_left_empty_is_not_called_a_gap_in_the_issue():
 @pytest.mark.parametrize("late", ["{id: 'a', mode: 'explain'}", "Promise.reject(Error('gone'))"])
 def test_a_late_answer_does_not_replace_the_explanation_opened_after_it(late):
     script = """
+let opens = 0;
 const waiting = {}, shown = [], box = {}, location = {hash: "#" + "a".repeat(16)};
 const $ = () => box, show = run => shown.push(run.id);
 const call = path => new Promise(done => { waiting[path.at(-1)] = done; });
@@ -194,3 +195,32 @@ second.then(() => waiting.a({late})).then(() => first)
   .then(() => process.stdout.write(JSON.stringify([shown, box.textContent])));
 """
     assert in_node(script) == [["b"], ""]
+
+
+@pytest.mark.parametrize("ends", ["done({id: 'a'})", "fail(Error('busy'))"])
+@pytest.mark.parametrize("moved", [True, False])
+def test_an_answer_does_not_replace_an_explanation_opened_while_waiting(ends, moved):
+    script = """
+const shown = [], boxes = {}, form = {querySelector: () => ({focus() {}})};
+const document = {forms: [form]}, location = {hash: ""}, history = {replaceState() {}};
+const $ = id => boxes[id] ??= {value: "link", kids: [], replaceChildren(...kids) { this.kids = kids; }};
+const el = (tag, props) => ({tag, ...props}), show = run => shown.push(run.id);
+let done, fail;
+const call = (path, body) => body ? new Promise((a, b) => { done = a; fail = b; })
+  : Promise.resolve({id: "b", mode: "explain"});
+"""
+    script += part_of_page("async function busy(", "// Links are built only from")
+    script += part_of_page("let opens = 0;", "\nopen();")
+    script += f"""
+form.onsubmit({{preventDefault() {{}}}});
+const visit = () => {{ location.hash = "#" + "b".repeat(16); $("result").kids = ["b"]; return open(); }};
+({str(moved).lower()} ? visit() : Promise.resolve()).then(() => {ends})
+  .then(() => new Promise(next => setTimeout(next)))
+  .then(() => process.stdout.write(JSON.stringify([shown, $("result").kids, $("status").kids])));
+"""
+    shown, result, status = in_node(script)
+    if moved:  # The other one stays, and the visitor can still open what they asked for.
+        assert shown == ["b"] and result == ["b"]
+        assert not ends.startswith("done") or status[0]["href"] == "#a"
+    else:
+        assert shown == (["a"] if ends.startswith("done") else [])

@@ -173,6 +173,14 @@ def get_explanation(repo: str, number: int, prompt_version: str, since: float) -
     return dict(row) if row else None
 
 
+def is_from_eval(run: dict) -> bool:
+    """Whether an eval made this run, or the explanation that this suggestion belongs to."""
+    ids = [run["id"], run["parent_run_id"]]
+    query = sa.select(eval_results.c.id).where(eval_results.c.run_id.in_(ids)).limit(1)
+    with engine.connect() as connection:
+        return connection.execute(query).first() is not None
+
+
 def get_suggestion(parent_run_id: str) -> dict | None:
     """The running or finished suggestion for an explanation."""
     with engine.connect() as connection:

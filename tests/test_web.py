@@ -209,10 +209,10 @@ def test_an_ai_outage_is_said_in_plain_words(web, monkeypatch):
     def down(turn):
         raise RuntimeError("quota")
 
-    fake = web.connect
-    monkeypatch.setattr(main, "connect", lambda: (scripted_model(down), httpx.Client()))
+    fake = main.connect
+    monkeypatch.setattr(main, "connect", lambda: (scripted_model(down), fake()[1]))
     message = explain(web).json()["message"]
-    assert message == "The AI is not available right now. Please try again later." and fake
+    assert message == "The AI is not available right now. Please try again later."
 
 
 def test_the_owner_can_see_why_the_bot_check_said_no(web, caplog):
@@ -328,6 +328,28 @@ def test_a_click_that_starts_nothing_does_not_use_up_the_hour(web, monkeypatch):
     assert db.visits_since(0) == before
 
 
+def test_a_suggestion_that_cannot_be_prepared_does_not_use_up_the_hour(web, monkeypatch):
+    parent, before = explain(web).json()["id"], db.visits_since(0)
+    monkeypatch.setattr(agent, "issue_text", lambda run: 1 / 0)
+    assert suggest(web, parent).status_code == 500
+    assert db.visits_since(0) == before and len(web.models) == 2
+
+
+def test_a_suggestion_finished_by_another_click_does_not_use_up_the_hour(web, monkeypatch):
+    parent = explain(web).json()["id"]
+    first, before = suggest(web, parent).json(), db.visits_since(0)
+    real, answers = db.get_suggestion, [None]  # It was not there yet when this click looked.
+    monkeypatch.setattr(db, "get_suggestion", lambda i: answers.pop() if answers else real(i))
+    assert suggest(web, parent).json() == first
+    assert db.visits_since(0) == before
+
+
+def test_a_crash_after_the_start_still_uses_up_the_hour(web, monkeypatch):
+    """The AI may have been paid by then, so it must not become a way around the limit."""
+    monkeypatch.setattr(db, "finish_run", lambda run: 1 / 0)
+    assert explain(web).status_code == 500 and db.visits_since(0) == 1
+
+
 def test_a_run_that_failed_still_uses_up_the_hour(web):
     web.replies = [READ, "Bye"]
     assert explain(web).json()["status"] == "stopped" and db.visits_since(0) == 1
@@ -385,6 +407,15 @@ def test_an_explanation_made_by_an_eval_is_not_shown_to_visitors(web):
     assert explain(web).json()["id"] != first["id"] and len(web.models) == 2
 
 
+def test_an_eval_cannot_be_opened_by_its_id(web):
+    explained = explain(web).json()["id"]
+    idea = suggest(web, explained).json()["id"]
+    db.add_eval_result("b", "c", explained, {})
+    for hidden in (explained, idea):
+        assert web.get(f"/api/runs/{hidden}").status_code == 404
+    assert suggest(web, explained).status_code == 409 and len(web.models) == 2
+
+
 def test_a_suggestion_needs_a_finished_explanation(web):
     for _ in range(11):  # A refusal starts nothing, so it does not use up the hour.
         assert suggest(web, "missing").status_code == 409
@@ -437,6 +468,22 @@ def test_the_page_never_turns_text_into_html():
     page = (main.WEB / "index.html").read_text(encoding="utf-8")
     for way in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
         assert way not in page
+
+
+@pytest.mark.parametrize("answer", [{"private": True}, {}, None])
+def test_a_private_repo_is_never_read(web, github, answer):
+    """Even with a token that could: anyone with the link can open an explanation."""
+    parent, before = explain(web).json()["id"], db.visits_since(0)
+    github.repo, github.requests[:] = answer, []
+    for refused in (explain(web, LINK[:-1] + "2"), suggest(web, parent)):
+        assert refused.status_code == 404 and "make sure the issue is public" in refused.text
+    assert set(github.paths) == {f"/repos/{REPO}"} and db.visits_since(0) == before
+    assert all(model.turn == 0 for model in web.models[1:])
+
+
+def test_nothing_is_read_while_github_cannot_say_if_a_repo_is_public(web, github):
+    github.down = True
+    assert explain(web).status_code == 404 and web.models[0].turn == 0
 
 
 def test_a_missing_key_is_a_clear_refusal(web, monkeypatch):

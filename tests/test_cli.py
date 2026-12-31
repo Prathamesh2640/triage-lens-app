@@ -68,3 +68,14 @@ def test_missing_key_is_named_but_no_value_is_shown(monkeypatch):
     with pytest.raises(SystemExit) as stop:
         cli.connect()
     assert "GITHUB_TOKEN" in str(stop.value) and "SECRET" not in str(stop.value)
+
+
+def test_a_private_repo_is_refused_in_the_terminal_too(terminal, github):
+    """It may save to the database of the website, which gives a saved answer to anyone."""
+    github.repo = {"private": True}
+    with pytest.raises(SystemExit, match="public"):
+        terminal("https://github.com/own/repo/issues/1")
+    assert github.paths == ["/repos/own/repo"]
+    github.down = True
+    with pytest.raises(SystemExit, match="unavailable"):
+        terminal("https://github.com/own/repo/issues/1")

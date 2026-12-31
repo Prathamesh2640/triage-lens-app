@@ -48,6 +48,7 @@ class FakeGitHub:
         self.found = [self.issues[1], self.issues[2]]
         self.search_status = {}  # search type -> status code
         self.down = False
+        self.repo = {"private": False}  # What GitHub says about every repo.
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -58,6 +59,8 @@ class FakeGitHub:
             kind = request.url.params.get("search_type", "normal")
             status = self.search_status.get(kind, 200)
             return httpx.Response(status, json={"items": self.found})
+        if path.startswith("/repos/") and path.count("/") == 3:
+            return httpx.Response(200 if self.repo else 404, json=self.repo)
         prefix = f"/repos/{REPO}/"
         if path.startswith(prefix + "issues/"):
             found = self.issues.get(int(path.rsplit("/", 1)[1]))

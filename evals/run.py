@@ -31,6 +31,10 @@ NO_ANSWERS = {"is_duplicate": None, "duplicate_ok": None, "missing_ok": None}
 DEMO_REPO = "/triage-lens-demo/"  # Deleted. Its 4 issues are kept in demo_issues.json.
 
 
+def without_guesses(batch: str, row: dict) -> dict:
+    return row | NO_ANSWERS if batch.split("-")[0] == "fresh" else row
+
+
 def searches_in(run: dict, steps: list[dict]) -> int:
     """How many searches a run sent to GitHub."""
     sent = sum(step["kind"] == "tool" and step["name"] == "search_issues" for step in steps)
@@ -117,6 +121,7 @@ def run_case(
         run_id = agent.explain(*link, model, client, before=case["created"], for_eval=True)["id"]
     row = score(case, db.get_run(run_id) or {}, db.get_steps(run_id))
     row["ms"] = max(0, row["ms"] - getattr(model, "waited_ms", 0))
+    row = without_guesses(batch, row)
     db.add_eval_result(batch, case["id"], run_id, row)
     return row
 
@@ -347,8 +352,8 @@ def rows_of(batch: str) -> list[dict]:
     rows = {result["case_id"]: result["scores"] for result in results if result["scores"]}
     if not rows:
         raise SystemExit(f"No batch named {batch}.")
-    unlabelled = batch.split("-")[0] == "fresh"
-    return [row | NO_ANSWERS if unlabelled else row for row in rows.values()]
+    # Again here, for rounds that were saved before this was done at the start.
+    return [without_guesses(batch, row) for row in rows.values()]
 
 
 def suggest_for_batch(batch: str) -> None:

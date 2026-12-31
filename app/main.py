@@ -7,7 +7,7 @@ import logging
 import os
 import secrets
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Literal
@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
 
 from app import agent, cli, db
-from app.github import make_client, parse_issue_link
+from app.github import GitHubError, is_public, make_client, parse_issue_link
 from app.guards import MAX_COST_USD, STUCK_SECONDS
 from app.models import build_model
 
@@ -108,14 +108,18 @@ def visitor_of(request: Request) -> str:
 
 
 @contextmanager
-def counted(request: Request) -> Iterator[None]:
-    """Count this click as a run, but not if it turns out that nothing was started."""
+def counted(request: Request) -> Iterator[Callable[[], None]]:
+    """Count this click as a run, unless the function it gives is never called.
+
+    Whatever went wrong before the start cost nothing. After it the AI may have been paid.
+    """
     visit = check_budget(request)
+    started: list[bool] = []
     try:
-        yield
-    except (HTTPException, agent.CannotSuggest):  # A run that started never raises these.
-        db.drop_visit(visit)
-        raise
+        yield lambda: started.append(True)
+    finally:
+        if not started:
+            db.drop_visit(visit)
 
 
 def check_budget(request: Request) -> int:
@@ -146,6 +150,16 @@ def connect() -> tuple[Model, httpx.Client]:
     return build_model(str(keys[0])), make_client(str(keys[1]))
 
 
+def check_public(client: httpx.Client, repo: str) -> None:
+    """The token should not reach private repos, but anyone could read what it finds there."""
+    try:
+        public = is_public(client, repo)
+    except GitHubError:  # Already logged.
+        public = False
+    if not public:
+        raise HTTPException(404, NOT_OPENED)
+
+
 def _message(run: dict) -> str | None:
     """Why there is no answer, without a word about how the product works inside."""
     if run["status"] == "done":
@@ -162,7 +176,7 @@ def _message(run: dict) -> str | None:
 def view(run_id: str) -> dict:
     """What a visitor may see. The steps stay with the owner: python -m app.cli trace <run id>."""
     run = db.get_run(run_id)
-    if not run:
+    if not run or db.is_from_eval(run):
         raise HTTPException(
             404, "This explanation was not found. Paste the issue link to get a new one."
         )
@@ -197,25 +211,29 @@ def start_run(click: NewRun, request: Request) -> dict:
     saved = db.get_explanation(*issue, agent.EXPLAIN_VERSION, time.time() - REUSE_SECONDS)
     if saved:
         return view(saved["id"])
-    with counted(request):
+    with counted(request) as on_start:
         model, client = connect()
         with client:
-            run = agent.explain(*issue, model, client)
+            check_public(client, issue[0])
+            run = agent.explain(*issue, model, client, on_start=on_start)
     return view(run["id"])
 
 
 @app.post("/api/runs/{run_id}/suggestion")
 def start_suggestion(run_id: RunId, click: Click, request: Request) -> dict:
     check_human(click.token)
-    saved = db.get_suggestion(run_id)
-    if saved and saved["status"] == "done":
-        return view(saved["id"])
     try:
-        agent.finished_explanation(run_id)
-        with counted(request):
+        parent = agent.finished_explanation(run_id)
+        if db.is_from_eval(parent):
+            raise agent.CannotSuggest("No finished explanation was found.")
+        saved = db.get_suggestion(run_id)
+        if saved and saved["status"] == "done":
+            return view(saved["id"])
+        with counted(request) as on_start:
             model, client = connect()
             with client:
-                run = agent.suggest(run_id, model, client)
+                check_public(client, parent["repo"])
+                run = agent.suggest(run_id, model, client, on_start=on_start)
     except agent.CannotSuggest as error:
         raise HTTPException(409, str(error)) from error
     return view(run["id"])
