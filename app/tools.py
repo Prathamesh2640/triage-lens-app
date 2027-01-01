@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Literal
 
 import httpx
@@ -155,18 +156,26 @@ def make_tools(run: dict, client: httpx.Client) -> list[Function]:
             query: Plain words that describe the problem. Search operators are ignored.
         """
         nonlocal title
-        by_title, title, similar = title, "", ""
+        by_title, title, similar, by_words = title, "", "", None
+        # GitHub ignores upper and lower case.
+        same = github.clean_query(query).lower() == github.clean_query(by_title).lower()
         # LLMs search with one or two words. The whole title finds the original more often.
         if github.clean_query(by_title):
-            try:
-                similar = github.search_issues(
-                    client, repo, by_title, target, before, excerpt=LONG_EXCERPT
-                )
-            except github.GitHubError:
-                similar = ""  # The search below reports it, if GitHub is really down.
-        same = github.clean_query(query).lower() == github.clean_query(by_title).lower()
-        found = similar if same else ""  # GitHub ignores upper and lower case.
+            with ThreadPoolExecutor(1) as pool:  # Two different searches run at the same time.
+                if not same:
+                    by_words = pool.submit(
+                        github.search_issues, client, repo, query, target, before
+                    )
+                try:
+                    similar = github.search_issues(
+                        client, repo, by_title, target, before, excerpt=LONG_EXCERPT
+                    )
+                except github.GitHubError:
+                    similar = ""  # The search below reports it, if GitHub is really down.
+        found = similar if same else ""
         try:
+            if by_words:
+                found = by_words.result()
             found = found or github.search_issues(client, repo, query, target, before)
         except github.GitHubError as error:
             if not FOUND.search(similar):
