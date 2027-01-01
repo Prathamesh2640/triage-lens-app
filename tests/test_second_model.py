@@ -51,11 +51,12 @@ def test_the_second_model_goes_through_the_same_guard(groq, client):
     assert sent[0]["model"] == models.SECOND_MODEL_ID and sent[0]["max_tokens"] == 2048
 
 
-def test_the_library_does_not_ask_again_behind_the_guard(groq, client):
+def test_the_library_does_not_ask_again_behind_the_guard(groq, client, monkeypatch):
+    monkeypatch.setattr(evals.guards, "RETRY_SECONDS", 0)
     model, sent, answers = groq
     answers["status"] = 429
     run = agent.explain("own/repo", 1, model, client)
-    assert run["stop_reason"] == "outage" and run["llm_calls"] == len(sent) == 1
+    assert run["stop_reason"] == "outage" and run["llm_calls"] == len(sent) == 2
 
 
 def test_thinking_is_not_counted_twice(groq, client):
@@ -112,6 +113,7 @@ def test_demo_issues_come_from_the_local_file(folder, monkeypatch):  # noqa: F81
 
 
 def test_a_round_stops_when_the_ai_is_away(folder, groq, monkeypatch, capsys):  # noqa: F811
+    monkeypatch.setattr(evals.guards, "RETRY_SECONDS", 0)
     model, sent, answers = groq
     answers["status"] = 429
     cases = [CASE, CASE | {"id": "c2"}]
@@ -119,7 +121,7 @@ def test_a_round_stops_when_the_ai_is_away(folder, groq, monkeypatch, capsys):  
     fake = evals.pretend_github([issue_json(1)])
     monkeypatch.setattr(evals.cli, "connect", lambda other: (model, fake))
     evals.main(["--second"])
-    assert len(sent) == 1 and "--resume tuning-" in capsys.readouterr().out
+    assert len(sent) == 2 and "--resume tuning-" in capsys.readouterr().out
 
 
 def test_the_website_does_not_load_the_second_provider():

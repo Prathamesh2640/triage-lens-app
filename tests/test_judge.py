@@ -139,14 +139,16 @@ def test_every_call_passes_the_guards(parent, monkeypatch):
     assert judge_runs()[0]["stop_reason"] == "max_calls"
 
 
-def test_a_failed_call_gives_none_and_the_model_can_be_used_again(parent):
+def test_a_failed_call_gives_none_and_the_model_can_be_used_again(parent, monkeypatch):
+    monkeypatch.setattr(guards, "RETRY_SECONDS", 0)
+
     def play(turn):
-        if turn == 1:
+        if turn <= 2:
             raise ModelProviderError("busy", status_code=429)
         return verdict()
 
     model = scripted_model(play)
-    assert judge.judge_run(parent, FACTS, model) is None and model.turn == 1
+    assert judge.judge_run(parent, FACTS, model) is None and model.turn == 2
     assert judge_runs()[0]["stop_reason"] == "outage"
     assert judge.judge_run(parent, FACTS, model)["explanation"]["clarity"] == 3
 
