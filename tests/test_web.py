@@ -382,6 +382,7 @@ def test_an_explanation_older_than_a_day_is_made_again(web, monkeypatch):
 def test_only_a_finished_explanation_of_the_same_issue_and_prompt_is_used_again(
     web, github, monkeypatch
 ):
+    monkeypatch.setattr(main, "LLM_CALLS_PER_MINUTE", 1000)
     web.replies = [READ, "Bye"]
     assert explain(web).json()["status"] == "stopped"
     web.replies = [READ, [explanation()]]
@@ -521,6 +522,18 @@ def test_a_run_is_not_started_when_the_ai_is_almost_used_up_for_this_minute(web,
     assert web.models == [] and db.visits_since(0) == 0
     later = main.time.time() + 61
     monkeypatch.setattr(main.time, "time", lambda: later)
+    assert explain(web).status_code == 200
+
+
+def test_runs_that_just_started_count_towards_the_limit_of_a_minute(web):
+    """Otherwise clicks at one moment all pass, because none has saved an AI call yet."""
+    now = main.time.time()
+    room = main.LLM_CALLS_PER_MINUTE // main.USUAL_LLM_CALLS
+    visits = [db.add_visit(f"v{n}", now, 10, 3600) for n in range(room)]
+    answer = explain(web)
+    assert answer.status_code == 429 and "in a minute" in answer.json()["detail"]
+    assert web.models == [] and db.visits_since(0) == room  # The refused one is forgotten.
+    db.drop_visit(visits[0])  # A click that started nothing gives its place back.
     assert explain(web).status_code == 200
 
 

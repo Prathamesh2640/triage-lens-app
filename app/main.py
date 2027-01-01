@@ -132,9 +132,6 @@ def check_budget(request: Request) -> int:
     now = time.time()
     if db.cost_since(now - 86400) + MAX_COST_USD > DAILY_COST_USD:
         raise HTTPException(429, "The site has reached its daily limit. Try again tomorrow.")
-    # Else this run, and those already going, would be refused by Gemini halfway.
-    if db.llm_calls_since(now - 60) + USUAL_LLM_CALLS > LLM_CALLS_PER_MINUTE:
-        raise HTTPException(429, "The site is busy. Try again in a minute.")
     visit = db.add_visit(visitor_of(request), now, RUNS_PER_HOUR, 3600)
     if visit is None:
         raise HTTPException(
@@ -146,6 +143,12 @@ def check_budget(request: Request) -> int:
     if db.cost_since(now - 86400) + started * MAX_COST_USD > DAILY_COST_USD:
         db.drop_visit(visit)
         raise HTTPException(429, "The site is busy. Try again in a few minutes.")
+    # Else Gemini would refuse this run, and those already going, halfway. Runs that just started
+    # have not saved their calls yet, so each visit, this one too, counts as a usual run.
+    calls = db.llm_calls_since(now - 60) + USUAL_LLM_CALLS
+    if max(calls, db.visits_since(now - 60) * USUAL_LLM_CALLS) > LLM_CALLS_PER_MINUTE:
+        db.drop_visit(visit)
+        raise HTTPException(429, "The site is busy. Try again in a minute.")
     return visit
 
 
