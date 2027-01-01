@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+import time
 from collections.abc import Callable
 
 import httpx
@@ -18,7 +19,7 @@ from app.tools import make_tools, untrusted
 
 log = logging.getLogger(__name__)
 
-EXPLAIN_VERSION = "explain_v10"
+EXPLAIN_VERSION = "explain_v11"
 # In parts, because the baselines of the evals use the same words without the steps about tools.
 EXPLAIN_START = """\
 You explain GitHub issues to people who are new to the project. You work on
@@ -66,7 +67,7 @@ def numbered(*steps: str) -> str:
 
 
 EXPLAIN_STEPS = numbered(
-    "Read the issue with get_issue.",
+    "Read the issue you are given.",
     """\
 Search for related issues. If the first search finds nothing useful, try
    different wording once or twice. Never repeat the same search.""",
@@ -120,6 +121,10 @@ class CannotSuggest(Exception):
     """Its text is short and safe to show to the user."""
 
 
+class AlreadyExplaining(Exception):
+    """Its text is short and safe to show to the user."""
+
+
 def run_agent(
     run: dict,
     model: Model,
@@ -127,18 +132,24 @@ def run_agent(
     prompt: str,
     message: str,
     tools: list[Function] | None = None,
+    read_first: bool = False,
 ) -> dict:
     """Run once, and always save how it ended. Our own status is used, never Agno's.
 
-    Evals can give fewer tools than the mode has.
+    Evals can give fewer tools than the mode has. With read_first, code reads the issue, as the
+    LLM's own get_issue would, and puts it before the message. That saves one LLM call.
     """
     try:
-        tools = tools or make_tools(run, client)
+        tools, hook = tools or make_tools(run, client), guard_tools(run)
+        if read_first:
+            number, get_issue = run["issue_number"], next(t for t in tools if t.name == "get_issue")
+            issue = hook("get_issue", get_issue.entrypoint, {"number": number})
+            message = f"Issue #{number}:\n{issue}\n\n{message}"
         output = Agent(
             model=guard_model(model, run, {tool.name for tool in tools}),
             system_message=prompt,
             tools=tools,
-            tool_hooks=[guard_tools(run)],
+            tool_hooks=[hook],
             telemetry=False,
         ).run(message)
         # Nothing below changes a run that a final tool or a guard already ended.
@@ -173,10 +184,12 @@ def explain(
     before: str | None = None,
     for_eval: bool = False,
     on_start: Callable[[], object] = lambda: None,
+    only_one: bool = False,
 ) -> dict:
     """Evals use before (YYYY-MM-DD) to hide newer issues, and can switch the guards off.
 
-    The website learns from on_start that a run exists, so that it counts only those.
+    The website learns from on_start that a run exists, so that it counts only those. It also
+    asks for only_one: no second run while another one is explaining the same issue.
     """
     run = db.create_run(
         mode="explain",
@@ -185,12 +198,18 @@ def explain(
         model=model.id,
         prompt_version=EXPLAIN_VERSION,
         guards_on=guards_on,
+        unless_running_since=time.time() - STUCK_SECONDS if only_one else None,
     )
+    if not run:
+        raise AlreadyExplaining(
+            "This issue is already being explained. Try again in half a minute to see the result."
+        )
     on_start()
     if for_eval:  # Marked before it starts, so the website never shows it, whatever happens.
         db.add_eval_result(UNSCORED, str(number), run["id"], {})
     run["before"] = before
-    return run_agent(run, model, client, EXPLAIN_PROMPT, f"Explain issue #{number}.")
+    message = f"Explain issue #{number}."
+    return run_agent(run, model, client, EXPLAIN_PROMPT, message, read_first=True)
 
 
 def issue_text(run: dict, steps: list[dict] | None = None) -> str:

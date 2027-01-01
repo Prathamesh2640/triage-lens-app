@@ -166,15 +166,15 @@ def test_step_times_and_the_model_are_saved(client):
         return "bye"
 
     run = agent.explain(REPO, 1, scripted_model(slow), client)
-    assert run["model"] == "scripted" and db.get_steps(run["id"])[0]["ms"] >= 20
+    assert run["model"] == "scripted" and db.get_steps(run["id"])[1]["ms"] >= 20
 
     def slow_github(request):
         guards.time.sleep(0.06)
         return httpx.Response(404)
 
     with httpx.Client(transport=httpx.MockTransport(slow_github), base_url="https://x.y") as fake:
-        run = explain(fake, [READ])
-    assert db.get_steps(run["id"])[1]["ms"] >= 20
+        run = explain(fake, "bye")
+    assert db.get_steps(run["id"])[0]["ms"] >= 20
 
 
 # What reaches the LLM
@@ -413,7 +413,7 @@ def test_a_refused_answer_does_not_hide_a_loop(github, client, order):
 
 def test_reads_over_the_limit_are_in_the_trace(client):
     many = [("search_issues", {"query": f"word {n}"}) for n in range(20)]
-    run = explain(client, [READ], [*many, explanation()])
+    run = explain(client, [*many, explanation()])
     steps = [s for s in db.get_steps(run["id"]) if s["name"] == "search_issues"]
     assert run["status"] == "done" and len(steps) == 20
     assert sum(s["is_error"] for s in steps) == 9

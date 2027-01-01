@@ -187,7 +187,7 @@ INSIDE = re.compile(
     [
         ([READ] * 9, LINK),  # Stopped for repeating itself.
         ([READ, "Bye"], LINK),  # Never gave an answer.
-        ([[("cannot_answer", {"reason": "GitHub refused the token."})]], LINK),
+        ([[("cannot_answer", {"reason": "GitHub refused the token."})]], LINK[:-1] + "9"),
         ([[("get_issue", {"number": 1})]] * 9, LINK),
     ],
 )
@@ -200,7 +200,7 @@ def test_a_failed_explanation_does_not_talk_about_the_inside(web, replies, link)
 
 def test_an_issue_that_was_never_opened_gets_our_own_words(web):
     web.replies = [[("cannot_answer", {"reason": "Whatever the AI says."})]]
-    assert "could not be opened" in explain(web).json()["message"]
+    assert "could not be opened" in explain(web, LINK[:-1] + "9").json()["message"]
     web.replies = [READ, [("cannot_answer", {"reason": "This is spam."})]]
     assert explain(web).json()["message"] == "This is spam."
 
@@ -260,6 +260,7 @@ def test_a_bad_link_is_refused_before_anything_else(web):
 
 
 def test_a_visitor_gets_ten_runs_an_hour(web, monkeypatch):
+    monkeypatch.setattr(main, "LLM_CALLS_PER_MINUTE", 1000)
     monkeypatch.setattr(main, "REUSE_SECONDS", 0)  # Every click is a new run.
     here = {"x-forwarded-for": "9.9.9.9"}
     run = explain(web, **here).json()
@@ -278,6 +279,7 @@ def test_a_visitor_gets_ten_runs_an_hour(web, monkeypatch):
 
 
 def test_one_home_network_is_one_visitor(web, monkeypatch):
+    monkeypatch.setattr(main, "LLM_CALLS_PER_MINUTE", 1000)
     monkeypatch.setattr(main, "REUSE_SECONDS", 0)  # Every click is a new run.
     # One IPv6 home owns millions of addresses that share their first half.
     for last in range(10):
@@ -498,7 +500,39 @@ def test_vercel_without_a_database_says_so(web, monkeypatch, caplog):
     monkeypatch.delattr(db, "engine")
     monkeypatch.setenv("VERCEL", "1")
     monkeypatch.setenv("DATABASE_URL", "")
-    assert web.get("/").status_code == 503 and "DATABASE_URL is missing" in caplog.text
+    answer = explain(web)
+    assert answer.status_code == 503 and "DATABASE_URL is missing" in caplog.text
+    assert web.get("/api/runs/x").status_code == 503 and web.asked == []
+
+
+def test_the_page_and_its_fonts_do_not_need_the_database(web, monkeypatch):
+    monkeypatch.delattr(db, "engine")
+    monkeypatch.setattr(main.cli, "open_database", lambda: 1 / 0)
+    for path in ("/", "/figtree-400.woff2"):
+        assert web.get(path).status_code == 200
+    assert web.get("/api/runs/x").status_code == 500
+
+
+def test_a_run_is_not_started_when_the_ai_is_almost_used_up_for_this_minute(web, run, monkeypatch):
+    for _ in range(main.LLM_CALLS_PER_MINUTE - main.USUAL_LLM_CALLS + 1):
+        db.add_step(run["id"], kind="llm", name="m")
+    answer = explain(web)
+    assert answer.status_code == 429 and "in a minute" in answer.json()["detail"]
+    assert web.models == [] and db.visits_since(0) == 0
+    later = main.time.time() + 61
+    monkeypatch.setattr(main.time, "time", lambda: later)
+    assert explain(web).status_code == 200
+
+
+def test_an_issue_that_is_being_explained_is_not_paid_for_twice(web, monkeypatch):
+    fields = {"repo": REPO, "issue_number": 1, "model": "m"}
+    db.create_run(mode="explain", prompt_version=agent.EXPLAIN_VERSION, **fields)
+    answer = explain(web)
+    assert answer.status_code == 409 and "already being explained" in answer.json()["detail"]
+    assert web.models[0].turn == 0 and db.visits_since(0) == 0
+    later = main.time.time() + main.STUCK_SECONDS + 1  # That one died.
+    monkeypatch.setattr(main.time, "time", lambda: later)
+    assert explain(web).json()["status"] == "done"
 
 
 def test_strangers_cannot_fake_log_lines(monkeypatch, capsys):

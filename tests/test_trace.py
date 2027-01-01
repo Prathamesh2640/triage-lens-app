@@ -16,15 +16,15 @@ def test_trace_lists_steps_and_adds_up(terminal, capsys, monkeypatch):
     monkeypatch.setitem(models.PRICES, "scripted", (1.0, 10.0))
     terminal(
         LINK,
-        replies=[[("get_issue", {"number": 77}), ("get_issue", {"number": 1})], [explanation()]],
+        replies=[[("get_issue", {"number": 77})], [explanation()]],
     )
     run_id = run_id_from(capsys.readouterr().out)
     cli.main(["trace", run_id])
     out = capsys.readouterr().out
     names = re.findall(r"^\s*\d+\. (\w+) +(\w+)", out, re.MULTILINE)
     assert names == [
-        ("llm", "scripted"),
         ("tool", "get_issue"),
+        ("llm", "scripted"),
         ("tool", "get_issue"),
         ("llm", "scripted"),
         ("tool", "submit_explanation"),

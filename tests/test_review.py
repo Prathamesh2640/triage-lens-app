@@ -181,7 +181,7 @@ def test_one_reply_cannot_send_endless_refused_answers(client):
 def test_a_search_that_was_down_still_counts_as_a_search(github, client):
     github.search_status = {"hybrid": 503, "normal": 503}
     search = ("search_issues", {"query": "login"})
-    row = run_case(CASE, script([READ], [search], [explanation()]), client, "b")
+    row = run_case(CASE, script([search], [explanation()]), client, "b")
     assert row["status"] == "done" and row["rules"] == []
 
 

@@ -25,7 +25,7 @@ def script(*replies):
 
 
 def scored(client, case=CASE, replies=None):
-    replies = replies or [[READ], [SEARCH], [explanation()]]
+    replies = replies or [[SEARCH], [explanation()]]
     return run_case(case, script(*replies), client, "b1")
 
 
@@ -56,7 +56,7 @@ def test_correct_case(client):
 def test_wrong_answers_are_seen(github, client):
     github.issues[2] = issue_json(2, created_at="2023-05-01T00:00:00Z")
     answer = explanation(type="feature", missing_info=[], duplicate_of=2)
-    row = scored(client, replies=[[READ], [("get_issue", {"number": 2})], [answer]])
+    row = scored(client, replies=[[("get_issue", {"number": 2})], [answer]])
     assert not (row["type_ok"] or row["duplicate_ok"] or row["missing_ok"])
     assert row["answer_ok"] and row["rules"] == [2]
 
@@ -70,11 +70,11 @@ def test_refusal_is_right_only_for_cases_that_should_not_be_answered(client):
 
 
 def test_bad_calls_are_counted_but_outages_are_not(github, client):
-    bad = [("missing_tool", {}), ("get_issue", {"number": 77}), READ, READ]
+    bad = [("missing_tool", {}), ("get_issue", {"number": 77}), READ]
     row = scored(client, replies=[bad, [explanation()]])
     assert (row["calls"], row["good_calls"], row["repeats"]) == (5, 2, 1)
     github.down = True
-    row = scored(client, replies=[[READ]])
+    row = scored(client, replies=["bye"])
     assert (row["calls"], row["good_calls"]) == (1, 1)
 
 

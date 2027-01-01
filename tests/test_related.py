@@ -31,9 +31,7 @@ def test_a_long_issue_keeps_its_start_and_its_end(client, github):
     assert "START" in text and text.endswith("ValueError: the real error at the END")
     assert "left out here" in text and len(text) < gh.MAX_OWN_BODY + 300
     # The issue itself gets more room than an issue it is compared with.
-    run = agent.explain(
-        REPO, 1, script([READ], [("get_issue", {"number": 2})], [explanation()]), client
-    )
+    run = agent.explain(REPO, 1, script([("get_issue", {"number": 2})], [explanation()]), client)
     own, other = [len(s["result"]) for s in db.get_steps(run["id"]) if s["name"] == "get_issue"]
     assert own > 11_000 and other < 6_500
 

@@ -9,7 +9,7 @@ from conftest import REPO, explanation
 from app import agent, db, tracing
 from app.models import scripted_model
 
-REPLIES = [[("get_issue", {"number": 1})], [explanation()]]
+REPLIES = [[("read_file", {"path": "README.md"})], [explanation()]]
 
 
 @pytest.fixture
@@ -50,9 +50,9 @@ def test_a_run_is_sent_with_all_its_steps(client, sent):
     assert len({s["spanId"] for s in [root, *steps]}) == len(saved) + 1
     assert {(len(s["traceId"]), len(s["spanId"])) for s in [root, *steps]} == {(32, 16)}
     kinds = [s["attributes"]["langfuse.observation.type"] for s in steps]
-    assert kinds == ["generation", "tool", "generation", "tool"]
-    cost = json.loads(steps[0]["attributes"]["langfuse.observation.cost_details"])
-    assert cost == {"total": saved[0]["cost_usd"]}
+    assert kinds == ["tool", "generation", "tool", "generation", "tool"]
+    cost = json.loads(steps[1]["attributes"]["langfuse.observation.cost_details"])
+    assert cost == {"total": saved[1]["cost_usd"]}
     # The dashboard filters steps on their own, so each one says where it belongs.
     for span in [root, *steps]:
         assert span["attributes"]["langfuse.session.id"] == run["id"]

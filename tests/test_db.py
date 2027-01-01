@@ -1,4 +1,5 @@
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -116,3 +117,36 @@ def test_a_connection_that_the_host_closed_is_replaced(run):
         )
     other.dispose()
     assert db.get_run(run["id"])["id"] == run["id"]
+
+
+def test_an_existing_database_gets_the_new_indexes():
+    names = {"ix_runs_created_at", "runs_of_issue", "one_suggestion_per_explanation"}
+    url = db.engine.url.render_as_string(hide_password=False)
+    with db.engine.begin() as connection:
+        for name in names:
+            connection.execute(db.sa.text(f"drop index {name}"))
+    for _ in range(2):  # The second start finds them there.
+        db.engine.dispose()
+        db.connect(url)
+    table = "pg_indexes" if POSTGRES else "sqlite_master"
+    column = "indexname" if POSTGRES else "name"
+    with db.engine.connect() as connection:
+        found = set(connection.execute(db.sa.text(f"select {column} from {table}")).scalars())
+    assert names <= found
+
+
+def test_only_one_of_many_clicks_at_the_same_moment_starts():
+    since = time.time() - 150
+    with ThreadPoolExecutor(8) as pool:
+        started = list(pool.map(lambda _: new_run(unless_running_since=since), range(8)))
+    [first] = [run for run in started if run]
+    assert db.get_run(first["id"])["status"] == "running"
+    assert new_run(unless_running_since=since, repo=REPO.upper()) is None
+    for other in ({"issue_number": 2}, {"prompt_version": "w"}, {"repo": "other/repo"}):
+        assert new_run(unless_running_since=since, **other)
+    assert new_run(unless_running_since=time.time() + 1)  # The first one is stuck by then.
+
+
+def test_a_running_eval_does_not_block_a_visitor():
+    db.add_eval_result("unscored", "c", new_run()["id"], {})
+    assert new_run(unless_running_since=0)

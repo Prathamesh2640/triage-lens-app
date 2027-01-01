@@ -127,24 +127,31 @@ def test_only_a_target_that_was_never_read_makes_an_outage(github, client):
         transport=gh.httpx.MockTransport(once), base_url="https://api.github.com"
     ) as fake:
         again = ("get_issue", {"number": 1.5})
-        assert scored(fake, [READ], [again], [explanation()])["outage"]
+        assert scored(fake, [again], [explanation()])["outage"]
+
+        def second(request):
+            calls.append(request)
+            github.down = len(calls) == 2
+            return real(request)
+
         calls.clear()
+        fake._transport = gh.httpx.MockTransport(second)
         other = ("get_issue", {"number": 2})
-        row = scored(fake, [other], [READ], [SEARCH], [explanation()])
+        row = scored(fake, [other], [SEARCH], [explanation()])
     assert row["status"] == "done" and not row["outage"]
 
 
 def test_the_same_missing_tool_twice_is_a_repeat(client):
-    row = scored(client, [READ, SEARCH], [("nope", {})], [("nope", {})], [explanation()])
+    row = scored(client, [SEARCH], [("nope", {})], [("nope", {})], [explanation()])
     assert row["repeats"] == 1 and row["rules"] == [4]
 
 
 def test_a_missing_tool_does_not_hide_that_the_issue_was_read_first(client):
-    assert scored(client, [READ, ("nope", {})], [SEARCH], [explanation()])["rules"] == []
+    assert scored(client, [("nope", {})], [SEARCH], [explanation()])["rules"] == []
 
 
 def test_two_final_answers_break_rule_5(client):
-    row = scored(client, [READ], [SEARCH], [explanation()])
+    row = scored(client, [SEARCH], [explanation()])
     steps = db.get_steps(row["run_id"])
     assert broken_rules(db.get_run(row["run_id"]), [*steps, steps[-1]]) == [5]
 
@@ -221,7 +228,7 @@ def test_a_round_is_not_continued_with_another_prompt(folder, monkeypatch, capsy
     evals.main([])
     batch = capsys.readouterr().out.split()[1]
     monkeypatch.setattr(agent, "EXPLAIN_VERSION", "explain_next")
-    with pytest.raises(SystemExit, match="explain_v10.*explain_next"):
+    with pytest.raises(SystemExit, match="explain_v11.*explain_next"):
         evals.main(["--resume", batch])
 
 

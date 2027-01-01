@@ -14,6 +14,7 @@ from typing import Annotated, Literal
 
 import httpx
 from agno.models.base import Model
+from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi import Path as UrlPath
 from fastapi.responses import FileResponse, HTMLResponse
@@ -30,6 +31,8 @@ WEB = Path(__file__).parent.parent / "web"
 BOT_CHECK = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
 RUNS_PER_HOUR = 10
 DAILY_COST_USD = 0.50
+LLM_CALLS_PER_MINUTE = 15  # Gemini's free tier, for the whole site.
+USUAL_LLM_CALLS = 4  # What one more run needs.
 REUSE_SECONDS = 86400  # After a day the issue may have changed, so it is explained again.
 NOT_SET_UP = "The site is not available right now. Please try again later."
 NOT_FINISHED = "This one could not be finished. Please try again, or try another issue."
@@ -45,10 +48,9 @@ def start_logging() -> None:
 
 
 def ready() -> None:
-    """Connect on the first request. The tables are created then, if they are missing."""
+    """Connect on the first API request. The tables are created then, if they are missing."""
     if hasattr(db, "engine"):
         return
-    start_logging()
     if os.getenv("VERCEL") and not os.getenv("DATABASE_URL"):  # It cannot save to a local file.
         log.error("DATABASE_URL is missing")
         raise HTTPException(503, NOT_SET_UP)
@@ -56,7 +58,10 @@ def ready() -> None:
 
 
 # Without the automatic API pages: visitors need only our own page.
-app = FastAPI(dependencies=[Depends(ready)], docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(
+    dependencies=[Depends(start_logging)], docs_url=None, redoc_url=None, openapi_url=None
+)
+NEEDS_DATABASE = [Depends(ready)]  # Every /api route. The page and its fonts work without it.
 
 
 RunId = Annotated[str, UrlPath(pattern=r"^[\w-]+$")]
@@ -127,6 +132,9 @@ def check_budget(request: Request) -> int:
     now = time.time()
     if db.cost_since(now - 86400) + MAX_COST_USD > DAILY_COST_USD:
         raise HTTPException(429, "The site has reached its daily limit. Try again tomorrow.")
+    # Else this run, and those already going, would be refused by Gemini halfway.
+    if db.llm_calls_since(now - 60) + USUAL_LLM_CALLS > LLM_CALLS_PER_MINUTE:
+        raise HTTPException(429, "The site is busy. Try again in a minute.")
     visit = db.add_visit(visitor_of(request), now, RUNS_PER_HOUR, 3600)
     if visit is None:
         raise HTTPException(
@@ -198,7 +206,7 @@ def view(run_id: str) -> dict:
     return kept | {"result": result, "message": _message(run)}
 
 
-@app.post("/api/runs")
+@app.post("/api/runs", dependencies=NEEDS_DATABASE)
 def start_run(click: NewRun, request: Request) -> dict:
     issue = parse_issue_link(click.link)
     if not issue:
@@ -215,11 +223,14 @@ def start_run(click: NewRun, request: Request) -> dict:
         model, client = connect()
         with client:
             check_public(client, issue[0])
-            run = agent.explain(*issue, model, client, on_start=on_start)
+            try:
+                run = agent.explain(*issue, model, client, on_start=on_start, only_one=True)
+            except agent.AlreadyExplaining as error:
+                raise HTTPException(409, str(error)) from error
     return view(run["id"])
 
 
-@app.post("/api/runs/{run_id}/suggestion")
+@app.post("/api/runs/{run_id}/suggestion", dependencies=NEEDS_DATABASE)
 def start_suggestion(run_id: RunId, click: Click, request: Request) -> dict:
     check_human(click.token)
     try:
@@ -239,7 +250,7 @@ def start_suggestion(run_id: RunId, click: Click, request: Request) -> dict:
     return view(run["id"])
 
 
-@app.get("/api/runs/{run_id}")
+@app.get("/api/runs/{run_id}", dependencies=NEEDS_DATABASE)
 def read_run(run_id: RunId) -> dict:
     return view(run_id)
 
@@ -252,6 +263,8 @@ def font(weight: Literal["400", "600"]) -> FileResponse:
 
 @app.get("/")
 def page() -> HTMLResponse:
+    if not os.getenv("TURNSTILE_SITE_KEY"):
+        load_dotenv()  # On a PC, the page may be asked for before anything else has read .env.
     if not os.getenv("TURNSTILE_SITE_KEY"):
         log.error("TURNSTILE_SITE_KEY is missing")
     nonce = secrets.token_urlsafe(16)

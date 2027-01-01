@@ -29,7 +29,7 @@ runs = sa.Table(
     sa.Column("tokens_out", sa.Integer),
     sa.Column("cost_usd", sa.Float),
     sa.Column("latency_ms", sa.Integer),
-    sa.Column("created_at", sa.Float, nullable=False),
+    sa.Column("created_at", sa.Float, nullable=False, index=True),
 )
 
 steps = sa.Table(
@@ -81,6 +81,8 @@ sa.Index(
     postgresql_where=_active,
 )
 
+sa.Index("runs_of_issue", sa.func.lower(runs.c.repo), runs.c.issue_number)
+
 engine: sa.Engine  # Set by connect().
 
 
@@ -97,8 +99,24 @@ def connect(url: str) -> None:
             connection.execute(sa.select(sa.func.pg_advisory_xact_lock(1)))
         metadata.create_all(connection)
         for index in runs.indexes:  # create_all skips new indexes of a table that already exists.
-            index.create(connection, checkfirst=True)
+            # Not checkfirst: on SQLite it cannot see an index on lower(repo).
+            connection.execute(sa.schema.CreateIndex(index, if_not_exists=True))
     engine = new  # Last, because the website takes it as a sign that the tables exist.
+
+
+def _of_issue(
+    mode: str, repo: str, number: int, prompt_version: str, since: float
+) -> list[sa.ColumnElement[bool]]:
+    """Runs of an issue that started after since. Those of evals are left out."""
+    return [
+        sa.func.lower(runs.c.repo) == repo.lower(),  # GitHub ignores upper and lower case here.
+        runs.c.issue_number == number,
+        runs.c.mode == mode,
+        runs.c.prompt_version == prompt_version,
+        runs.c.created_at > since,
+        # An eval may use another model, hide newer issues or switch the guards off.
+        runs.c.id.not_in(sa.select(eval_results.c.run_id)),
+    ]
 
 
 def create_run(
@@ -110,7 +128,9 @@ def create_run(
     prompt_version: str,
     guards_on: bool = True,
     parent_run_id: str | None = None,
-) -> dict:
+    unless_running_since: float | None = None,
+) -> dict | None:
+    """Give unless_running_since to get None if such a run of this issue started after it."""
     row = {
         "id": secrets.token_urlsafe(12),
         "mode": mode,
@@ -123,8 +143,19 @@ def create_run(
         "status": "running",
         "created_at": time.time(),
     }
+    new = runs.insert().values(row)
+    if unless_running_since is not None:
+        # Checked and saved in one statement, so that of two clicks at one moment only one starts.
+        values = [sa.literal(value, runs.c[key].type) for key, value in row.items()]
+        same = _of_issue(mode, repo, issue_number, prompt_version, unless_running_since)
+        free = ~sa.exists().where(*same, runs.c.status == "running")
+        new = runs.insert().from_select(list(row), sa.select(*values).where(free))
     with engine.begin() as connection:
-        connection.execute(runs.insert().values(row))
+        if unless_running_since is not None and connection.dialect.name == "postgresql":
+            # Postgres does not show one statement what another has not committed yet.
+            connection.execute(sa.select(sa.func.pg_advisory_xact_lock(2)))
+        if not connection.execute(new).rowcount:
+            return None
     live = {"stop_reason": None, "result": None, "ended": False, "before": None}
     return row | live | {"started": time.monotonic()}
 
@@ -157,16 +188,8 @@ def get_run(run_id: str) -> dict | None:
 
 def get_explanation(repo: str, number: int, prompt_version: str, since: float) -> dict | None:
     """The newest finished explanation of an issue made since then."""
-    query = runs.select().where(
-        sa.func.lower(runs.c.repo) == repo.lower(),  # GitHub ignores upper and lower case here.
-        runs.c.issue_number == number,
-        runs.c.mode == "explain",
-        runs.c.status == "done",
-        runs.c.prompt_version == prompt_version,
-        runs.c.created_at > since,
-        # An eval may use another model, hide newer issues or switch the guards off.
-        runs.c.id.not_in(sa.select(eval_results.c.run_id)),
-    )
+    same = _of_issue("explain", repo, number, prompt_version, since)
+    query = runs.select().where(*same, runs.c.status == "done")
     with engine.connect() as connection:
         newest = query.order_by(runs.c.created_at.desc())
         row = connection.execute(newest).mappings().first()
@@ -249,6 +272,16 @@ def cost_since(moment: float) -> float:
     query = sa.select(sa.func.coalesce(sa.func.sum(steps.c.cost_usd), 0.0))
     with engine.connect() as connection:
         return connection.execute(query.join(runs).where(runs.c.created_at > moment)).scalar_one()
+
+
+def llm_calls_since(moment: float) -> int:
+    """LLM calls of the runs that started since then, failed calls too."""
+    # ponytail: a step has no time of its own, so late calls of an older run are missed. Runs take
+    # about 10 seconds, and a 429 is tried once more. Give steps a created_at if that is too rough.
+    query = sa.select(sa.func.count()).select_from(steps.join(runs))
+    query = query.where(runs.c.created_at > moment, steps.c.kind == "llm")
+    with engine.connect() as connection:
+        return connection.execute(query).scalar_one()
 
 
 def add_visit(visitor: str, now: float, most: int, seconds: int) -> int | None:
