@@ -154,7 +154,8 @@ def create_run(
         if unless_running_since is not None and connection.dialect.name == "postgresql":
             # Postgres does not show one statement what another has not committed yet.
             connection.execute(sa.select(sa.func.pg_advisory_xact_lock(2)))
-        if not connection.execute(new).rowcount:
+        # Not rowcount: it is unknown for this on Postgres.
+        if not connection.execute(new.returning(runs.c.id)).first():
             return None
     live = {"stop_reason": None, "result": None, "ended": False, "before": None}
     return row | live | {"started": time.monotonic()}
