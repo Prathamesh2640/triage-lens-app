@@ -23,6 +23,8 @@ MAX_SECONDS = 60
 # (30 seconds) and its tool calls. Only after that is a run surely dead.
 STUCK_SECONDS = 150
 RETRY_SECONDS = 3  # Wait before the one retry when the LLM provider is briefly down.
+# Gemini says in a 429 how long to wait, as in 'retryDelay': '23s'.
+RETRY_DELAY = re.compile(r"retryDelay\W+(\d+)")
 MAX_LLM_CALLS = 8
 # One LLM reply can ask for many tools. Reads and tries at a final answer are counted apart, so
 # many reads never block the answer.
@@ -63,8 +65,8 @@ def end_run(
         run.update(ended=True, status=status, stop_reason=stop_reason, result=result)
 
 
-def _is_late(run: dict) -> bool:
-    return time.monotonic() - run["started"] > MAX_SECONDS
+def _is_late(run: dict, wait: float = 0) -> bool:
+    return time.monotonic() + wait - run["started"] > MAX_SECONDS
 
 
 def _limit_reached(run: dict) -> str | None:
@@ -100,6 +102,19 @@ def _is_outage(error: Exception) -> bool:
     return code == 429 or code >= 500  # Agno reports timeouts and lost connections as 502.
 
 
+def _retry_wait(error: Exception) -> float | None:
+    """Seconds to wait before asking once more, or None if that would not help."""
+    if not _is_outage(error):
+        return None
+    if getattr(error, "status_code", None) != 429:
+        return RETRY_SECONDS
+    details = str(error.__cause__)  # Agno keeps only the short text, and Google's error below it.
+    if "PerDay" in details:  # Used up until tomorrow.
+        return None
+    delay = RETRY_DELAY.search(details)
+    return max(RETRY_SECONDS, int(delay[1]) + 1 if delay else 0)
+
+
 def guard_model(model: Model, run: dict, tool_names: set[str] | None = None) -> Model:
     """Replace model.invoke, the one function Agno uses for every LLM call (retries too)."""
     call_llm = model.invoke
@@ -127,8 +142,10 @@ def guard_model(model: Model, run: dict, tool_names: set[str] | None = None) -> 
             if malformed:  # Agno asks once more, through this same guard.
                 run["bad_reply"] = True
                 raise
-            if may_retry and _is_outage(error) and code != 429:
-                time.sleep(RETRY_SECONDS)
+            wait = _retry_wait(error) if may_retry else None
+            # No visitor should wait for a retry that the time limit would then forbid.
+            if wait is not None and not _is_late(run, wait):
+                time.sleep(wait)
                 if not _limit_reached(run):
                     return guarded_invoke(*args, may_retry=False, **kwargs)
             reason = "outage" if _is_outage(error) else "crash"

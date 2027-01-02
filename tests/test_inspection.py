@@ -135,7 +135,7 @@ def test_a_suggestion_that_was_given_up_is_not_shown_as_done(client, monkeypatch
 
     def slow(turn):
         monkeypatch.setattr(db.time, "time", lambda: 9e9)
-        db.give_up_stuck_suggestion(parent["id"], guards.STUCK_SECONDS)
+        db.give_up_stuck(parent["id"], guards.STUCK_SECONDS)
         return [("submit_suggestion", IDEA)]
 
     run = agent.suggest(parent["id"], scripted_model(slow), client)

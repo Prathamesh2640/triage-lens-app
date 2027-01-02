@@ -1,5 +1,6 @@
 """Finding the original of a duplicate: the first search also uses the title of the issue."""
 
+import threading
 import time
 
 from conftest import REPO, issue_json
@@ -28,11 +29,8 @@ def results(run):
 def test_the_first_search_also_looks_for_the_title_of_the_issue(github, client):
     github.issues[1] = issue_json(1, title="Cookies are lost: 0.14.0 (regression)")
     run = play(client, [READ], [SEARCH], [("search_issues", {"query": "session"})])
-    assert [q.partition("is:issue ")[2] for q in queries(github)] == [
-        "Cookies are lost 0.14.0 regression",
-        "login",
-        "session",
-    ]
+    *both, last = [q.partition("is:issue ")[2] for q in queries(github)]
+    assert sorted(both) == ["Cookies are lost 0.14.0 regression", "login"] and last == "session"
     first, second = results(run)
     assert "title of this issue" in first and "title of this issue" not in second
     # Our own words stand outside the mark for text from strangers.
@@ -108,3 +106,17 @@ def test_a_failed_search_does_not_hide_what_the_title_found(github, client):
         github.found = []
         [found] = results(play(fake, [READ], [SEARCH]))  # Nothing to keep, so it is an error.
     assert found == "GitHub is unavailable. Do not retry this call."
+
+
+def test_the_two_first_searches_run_at_the_same_time(github, client):
+    both, real = threading.Barrier(2, timeout=5), github.handle
+
+    def handle(request):
+        if request.url.path == "/search/issues":
+            both.wait()  # Fails unless the other search is on its way too.
+        return real(request)
+
+    transport = gh.httpx.MockTransport(handle)
+    with gh.httpx.Client(transport=transport, base_url="https://api.github.com") as fake:
+        [found] = results(play(fake, [READ], [SEARCH]))
+    assert "By the title of this issue:\n#2" in found and "By your words:\nNothing else." in found

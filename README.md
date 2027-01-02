@@ -71,11 +71,11 @@ The shapes and the font are adapted from [Astryx](https://github.com/meta/astryx
 
 The page shows the explanation, and suggestions when you ask. It does not show the steps behind them. The owner can see those with `python -m app.cli trace <run id>`, using the site's `DATABASE_URL`.
 
-An issue that was explained in the last 24 hours gets the saved explanation. That needs no AI call and does not count towards the limits.
+An issue that was explained in the last 24 hours gets the saved explanation. That needs no AI call and does not count towards the limits. If someone else's explanation of it is still being made, the visitor is asked to try again in half a minute.
 
 **Monitoring (optional).** With the three `LANGFUSE_` settings in `.env`, every run is sent to your own [Langfuse](https://langfuse.com) project as an OpenTelemetry trace: each AI call, tool call and guard action, with its time, tokens and cost. It holds the text of the issue and the answer, and nothing about the visitor. Without the settings nothing is sent, and if Langfuse is down the visitor still gets the answer.
 
-Gemini's free tier allowed 15 LLM requests per minute and 500 per day when this was tested. That is about 3 runs per minute and 90 per day.
+Gemini's free tier allowed 15 LLM requests per minute and 500 per day when this was tested. That is about 3 runs per minute and 90 per day. The website starts no run that would probably pass 15 requests in a minute. If Gemini still says it is busy, the call is tried once more, after the wait Gemini asks for, when the run has time left for that.
 
 ## Limits per run
 
@@ -97,6 +97,8 @@ The website adds two more: 10 runs an hour per visitor, and $0.50 a day for ever
 Model `gemini-3.5-flash-lite`, 24 to 27 December 2026. The test issues come from `encode/httpx`, plus 4 written for this project. 15 cases are for tuning, 10 were kept aside.
 
 These rounds cannot be repeated: by 31 December 2026 `encode/httpx` had turned off its issues, so 21 of the 25 cases can no longer be read. That day 14 newer issues from other projects were explained again with `explain_v10`: 13 got an explanation, and one run was stopped at the limit of 8 LLM calls.
+
+On 2 January 2027 a version in which code reads the issue before the first AI call (`explain_v11`) was tried on those 14 issues. It was meant to save one AI call per run, but the AI read the issue again in 12 of 14 runs and nothing was saved: 75 calls in all, against 68, 75 and 77 in three rounds of `explain_v10`. It is not used. In the newest of those rounds, also from 2 January, 13 of the 14 issues got an explanation and one run was stopped at the limit of 8 calls.
 
 The website runs `explain_v10` since 27 December 2026. It says why each related issue is related, and keeps the end of a long issue, where logs often have the real error. The kept-aside round ran on the code that was live that day. Fixes from 31 December 2026 change what the AI reads only when a search fails or an issue is longer than 12,000 characters. Apart from these two additions it is about as good as `explain_v7`, not better.
 
@@ -319,7 +321,7 @@ The cases are not in this repo. `evals/run.py` reads them from `evals/cases.json
 2. Add a Neon Postgres database from Vercel's storage page. It sets `DATABASE_URL`. Choose the same region as the functions (Washington, D.C. unless you change it), because one run makes many small database requests.
 3. Add a Turnstile widget in Cloudflare. Its hostname must be the exact address Vercel gives the site, which may not be the project's name.
 4. Set `GEMINI_API_KEY`, `GITHUB_TOKEN`, `TURNSTILE_SITE_KEY` and `TURNSTILE_SECRET_KEY` in Vercel, then deploy again.
-5. Open the site once yourself. The first visit creates the tables.
+5. Explain one issue on the site yourself. The first explanation creates the tables.
 6. To hold a release until the tests pass, open Settings > Build and Deployment > Deployment Checks and add the GitHub check `test`.
 
 ## Licence

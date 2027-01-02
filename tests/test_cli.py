@@ -70,6 +70,15 @@ def test_missing_key_is_named_but_no_value_is_shown(monkeypatch):
     assert "GITHUB_TOKEN" in str(stop.value) and "SECRET" not in str(stop.value)
 
 
+def test_no_suggestion_for_a_repo_that_became_private(terminal, github, capsys):
+    terminal(LINK, replies=[READ, [explanation()]])
+    run_id = capsys.readouterr().out.split("Run ID: ")[1].strip()
+    github.repo, github.requests[:] = {"private": True}, []
+    with pytest.raises(SystemExit, match="public"):
+        terminal("suggest", run_id)
+    assert github.paths == ["/repos/own/repo"]
+
+
 def test_a_private_repo_is_refused_in_the_terminal_too(terminal, github):
     """It may save to the database of the website, which gives a saved answer to anyone."""
     github.repo = {"private": True}

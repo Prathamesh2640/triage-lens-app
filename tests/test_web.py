@@ -205,6 +205,20 @@ def test_an_issue_that_was_never_opened_gets_our_own_words(web):
     assert explain(web).json()["message"] == "This is spam."
 
 
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "GitHub refused the token. Do not retry this call.",
+        "GitHub's request limit was reached.",
+        "The get_issue tool failed.",
+    ],
+)
+def test_a_reason_of_the_ai_does_not_talk_about_the_inside(web, reason):
+    web.replies = [READ, [("cannot_answer", {"reason": reason})]]
+    run = explain(web).json()
+    assert run["status"] == "not_answered" and run["message"] == main.NOT_FINISHED
+
+
 def test_an_ai_outage_is_said_in_plain_words(web, monkeypatch):
     def down(turn):
         raise RuntimeError("quota")
@@ -253,6 +267,12 @@ def test_nothing_runs_while_the_bot_check_is_down_or_not_set_up(web, monkeypatch
     assert explain(web).status_code == 503 and web.models == []
 
 
+@pytest.mark.parametrize("odd", [["x"], "yes", None])
+def test_an_odd_answer_of_the_bot_check_is_no_crash(web, odd):
+    web.answer = odd
+    assert explain(web).status_code == 503 and web.models == []
+
+
 def test_a_bad_link_is_refused_before_anything_else(web):
     answer = explain(web, "https://example.com/own/repo/issues/1")
     assert answer.status_code == 400 and "github.com/owner/repo/issues/123" in answer.text
@@ -260,6 +280,7 @@ def test_a_bad_link_is_refused_before_anything_else(web):
 
 
 def test_a_visitor_gets_ten_runs_an_hour(web, monkeypatch):
+    monkeypatch.setattr(main, "LLM_CALLS_PER_MINUTE", 1000)
     monkeypatch.setattr(main, "REUSE_SECONDS", 0)  # Every click is a new run.
     here = {"x-forwarded-for": "9.9.9.9"}
     run = explain(web, **here).json()
@@ -278,6 +299,7 @@ def test_a_visitor_gets_ten_runs_an_hour(web, monkeypatch):
 
 
 def test_one_home_network_is_one_visitor(web, monkeypatch):
+    monkeypatch.setattr(main, "LLM_CALLS_PER_MINUTE", 1000)
     monkeypatch.setattr(main, "REUSE_SECONDS", 0)  # Every click is a new run.
     # One IPv6 home owns millions of addresses that share their first half.
     for last in range(10):
@@ -380,6 +402,7 @@ def test_an_explanation_older_than_a_day_is_made_again(web, monkeypatch):
 def test_only_a_finished_explanation_of_the_same_issue_and_prompt_is_used_again(
     web, github, monkeypatch
 ):
+    monkeypatch.setattr(main, "LLM_CALLS_PER_MINUTE", 1000)
     web.replies = [READ, "Bye"]
     assert explain(web).json()["status"] == "stopped"
     web.replies = [READ, [explanation()]]
@@ -420,6 +443,17 @@ def test_a_suggestion_needs_a_finished_explanation(web):
     for _ in range(11):  # A refusal starts nothing, so it does not use up the hour.
         assert suggest(web, "missing").status_code == 409
     assert web.get("/api/runs/missing").status_code == 404 and web.models == []
+
+
+def test_a_run_that_was_killed_gets_an_ending(web, run):
+    path = f"/api/runs/{run['id']}"
+    assert web.get(path).json()["status"] == "running"  # It may still be working.
+    with db.engine.begin() as connection:
+        old = time.time() - main.STUCK_SECONDS - 1
+        connection.execute(db.runs.update().values(created_at=old))
+    shown = web.get(path).json()
+    assert shown["status"] == "error" and "took too long" in shown["message"]
+    assert db.get_run(run["id"])["stop_reason"] == "time"
 
 
 def test_an_odd_run_id_is_refused(web):
@@ -498,7 +532,51 @@ def test_vercel_without_a_database_says_so(web, monkeypatch, caplog):
     monkeypatch.delattr(db, "engine")
     monkeypatch.setenv("VERCEL", "1")
     monkeypatch.setenv("DATABASE_URL", "")
-    assert web.get("/").status_code == 503 and "DATABASE_URL is missing" in caplog.text
+    answer = explain(web)
+    assert answer.status_code == 503 and "DATABASE_URL is missing" in caplog.text
+    assert web.get("/api/runs/x").status_code == 503 and web.asked == []
+
+
+def test_the_page_and_its_fonts_do_not_need_the_database(web, monkeypatch):
+    monkeypatch.delattr(db, "engine")
+    monkeypatch.setattr(main.cli, "open_database", lambda: 1 / 0)
+    for path in ("/", "/figtree-400.woff2"):
+        assert web.get(path).status_code == 200
+    assert web.get("/api/runs/x").status_code == 500
+
+
+def test_a_run_is_not_started_when_the_ai_is_almost_used_up_for_this_minute(web, run, monkeypatch):
+    for _ in range(main.LLM_CALLS_PER_MINUTE - main.USUAL_LLM_CALLS + 1):
+        db.add_step(run["id"], kind="llm", name="m")
+    answer = explain(web)
+    assert answer.status_code == 429 and "in a minute" in answer.json()["detail"]
+    assert web.models == [] and db.visits_since(0) == 0
+    later = main.time.time() + 61
+    monkeypatch.setattr(main.time, "time", lambda: later)
+    assert explain(web).status_code == 200
+
+
+def test_runs_that_just_started_count_towards_the_limit_of_a_minute(web):
+    """Otherwise clicks at one moment all pass, because none has saved an AI call yet."""
+    now = main.time.time()
+    room = main.LLM_CALLS_PER_MINUTE // main.USUAL_LLM_CALLS
+    visits = [db.add_visit(f"v{n}", now, 10, 3600) for n in range(room)]
+    answer = explain(web)
+    assert answer.status_code == 429 and "in a minute" in answer.json()["detail"]
+    assert web.models == [] and db.visits_since(0) == room  # The refused one is forgotten.
+    db.drop_visit(visits[0])  # A click that started nothing gives its place back.
+    assert explain(web).status_code == 200
+
+
+def test_an_issue_that_is_being_explained_is_not_paid_for_twice(web, monkeypatch):
+    fields = {"repo": REPO, "issue_number": 1, "model": "m"}
+    db.create_run(mode="explain", prompt_version=agent.EXPLAIN_VERSION, **fields)
+    answer = explain(web)
+    assert answer.status_code == 409 and "already being explained" in answer.json()["detail"]
+    assert web.models[0].turn == 0 and db.visits_since(0) == 0
+    later = main.time.time() + main.STUCK_SECONDS + 1  # That one died.
+    monkeypatch.setattr(main.time, "time", lambda: later)
+    assert explain(web).json()["status"] == "done"
 
 
 def test_strangers_cannot_fake_log_lines(monkeypatch, capsys):

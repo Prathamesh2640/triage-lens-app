@@ -130,11 +130,23 @@ def show_trace(run_id: str) -> None:
     )
 
 
+def check_public(client: httpx.Client, repo: str) -> None:
+    """What is saved here can be read on the website, if both use one database."""
+    try:
+        public = is_public(client, repo)
+    except GitHubError as error:
+        raise SystemExit(str(error)) from error
+    if not public:
+        raise SystemExit("Only issues of public repos can be explained.")
+
+
 def main(argv: list[str]) -> None:
     match argv:
         case ["suggest", run_id]:
+            model, client = connect()
             try:
-                show_run(agent.suggest(run_id, *connect()))
+                check_public(client, agent.finished_explanation(run_id)["repo"])
+                show_run(agent.suggest(run_id, model, client))
             except agent.CannotSuggest as error:
                 raise SystemExit(str(error)) from error
         case ["trace", run_id]:
@@ -147,11 +159,7 @@ def main(argv: list[str]) -> None:
                     f"Use a link like https://github.com/owner/repo/issues/123\n\n{USAGE}"
                 )
             model, client = connect()
-            try:  # What is saved here can be read on the website, if both use one database.
-                if not is_public(client, issue[0]):
-                    raise SystemExit("Only issues of public repos can be explained.")
-            except GitHubError as error:
-                raise SystemExit(str(error)) from error
+            check_public(client, issue[0])
             show_run(agent.explain(*issue, model, client))
         case _:
             raise SystemExit(USAGE)

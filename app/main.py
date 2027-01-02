@@ -5,6 +5,7 @@ import hmac
 import ipaddress
 import logging
 import os
+import re
 import secrets
 import time
 from collections.abc import Callable, Iterator
@@ -14,6 +15,7 @@ from typing import Annotated, Literal
 
 import httpx
 from agno.models.base import Model
+from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi import Path as UrlPath
 from fastapi.responses import FileResponse, HTMLResponse
@@ -21,8 +23,9 @@ from pydantic import BaseModel, Field
 
 from app import agent, cli, db
 from app.github import GitHubError, is_public, make_client, parse_issue_link
-from app.guards import MAX_COST_USD, STUCK_SECONDS
+from app.guards import FINAL_TOOLS, MAX_COST_USD, STUCK_SECONDS
 from app.models import build_model
+from app.tools import READ_TOOLS
 
 log = logging.getLogger(__name__)
 
@@ -30,12 +33,22 @@ WEB = Path(__file__).parent.parent / "web"
 BOT_CHECK = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
 RUNS_PER_HOUR = 10
 DAILY_COST_USD = 0.50
+LLM_CALLS_PER_MINUTE = 15  # Gemini's free tier, for the whole site.
+USUAL_LLM_CALLS = 5  # What one more run needs, measured with explain_v10.
 REUSE_SECONDS = 86400  # After a day the issue may have changed, so it is explained again.
 NOT_SET_UP = "The site is not available right now. Please try again later."
 NOT_FINISHED = "This one could not be finished. Please try again, or try another issue."
 NOT_OPENED = (
     "This issue could not be opened. Check the link and make sure the issue is public, "
     "or try again later."
+)
+
+# The AI can repeat an error text that was meant for it. Visitors came for the issue, not for this.
+INSIDE = re.compile(
+    r"\b(?:tools?|tokens?|agent|LLM|prompt|(?:request|rate) limit|retry this call|"
+    + "|".join(READ_TOOLS + FINAL_TOOLS)
+    + r")\b",
+    re.IGNORECASE,
 )
 
 
@@ -45,10 +58,9 @@ def start_logging() -> None:
 
 
 def ready() -> None:
-    """Connect on the first request. The tables are created then, if they are missing."""
+    """Connect on the first API request. The tables are created then, if they are missing."""
     if hasattr(db, "engine"):
         return
-    start_logging()
     if os.getenv("VERCEL") and not os.getenv("DATABASE_URL"):  # It cannot save to a local file.
         log.error("DATABASE_URL is missing")
         raise HTTPException(503, NOT_SET_UP)
@@ -56,7 +68,10 @@ def ready() -> None:
 
 
 # Without the automatic API pages: visitors need only our own page.
-app = FastAPI(dependencies=[Depends(ready)], docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(
+    dependencies=[Depends(start_logging)], docs_url=None, redoc_url=None, openapi_url=None
+)
+NEEDS_DATABASE = [Depends(ready)]  # Every /api route. The page and its fonts work without it.
 
 
 RunId = Annotated[str, UrlPath(pattern=r"^[\w-]+$")]
@@ -80,7 +95,9 @@ def check_human(token: str) -> None:
         if reply.is_server_error:
             reply.raise_for_status()
         answer = reply.json()  # A wrong key arrives as 400, with the reason inside.
-    except (httpx.HTTPError, ValueError) as error:
+        if not isinstance(answer, dict):
+            raise TypeError("The answer is not an object")
+    except (httpx.HTTPError, TypeError, ValueError) as error:
         log.exception("The bot check failed to run")
         raise HTTPException(
             503, "We cannot check that you are a person right now. Please try again later."
@@ -138,6 +155,12 @@ def check_budget(request: Request) -> int:
     if db.cost_since(now - 86400) + started * MAX_COST_USD > DAILY_COST_USD:
         db.drop_visit(visit)
         raise HTTPException(429, "The site is busy. Try again in a few minutes.")
+    # Else Gemini would refuse this run, and those already going, halfway. Runs that just started
+    # have not saved their calls yet, so each visit, this one too, counts as a usual run.
+    calls = db.llm_calls_since(now - 60) + USUAL_LLM_CALLS
+    if max(calls, db.visits_since(now - 60) * USUAL_LLM_CALLS) > LLM_CALLS_PER_MINUTE:
+        db.drop_visit(visit)
+        raise HTTPException(429, "The site is busy. Try again in a minute.")
     return visit
 
 
@@ -170,7 +193,10 @@ def _message(run: dict) -> str | None:
         opened = [s for s in db.get_steps(run["id"]) if s["name"] == "get_issue"]
         if all(step["is_error"] for step in opened):  # Then the AI only repeats an error text.
             return NOT_OPENED
-    return (run["result"] or {}).get("message")
+    message = (run["result"] or {}).get("message")
+    if run["status"] == "not_answered" and INSIDE.search(message or ""):
+        return NOT_FINISHED
+    return message
 
 
 def view(run_id: str) -> dict:
@@ -180,6 +206,9 @@ def view(run_id: str) -> dict:
         raise HTTPException(
             404, "This explanation was not found. Paste the issue link to get a new one."
         )
+    if run["status"] == "running":
+        db.give_up_stuck(run_id, STUCK_SECONDS)
+        run = db.get_run(run_id) or run
     kept = {key: run[key] for key in ("id", "mode", "repo", "issue_number", "status")}
     result = run["result"] if run["status"] == "done" else None
     steps = db.get_steps(run_id) if result else []
@@ -198,7 +227,7 @@ def view(run_id: str) -> dict:
     return kept | {"result": result, "message": _message(run)}
 
 
-@app.post("/api/runs")
+@app.post("/api/runs", dependencies=NEEDS_DATABASE)
 def start_run(click: NewRun, request: Request) -> dict:
     issue = parse_issue_link(click.link)
     if not issue:
@@ -215,11 +244,14 @@ def start_run(click: NewRun, request: Request) -> dict:
         model, client = connect()
         with client:
             check_public(client, issue[0])
-            run = agent.explain(*issue, model, client, on_start=on_start)
+            try:
+                run = agent.explain(*issue, model, client, on_start=on_start, only_one=True)
+            except agent.AlreadyExplaining as error:
+                raise HTTPException(409, str(error)) from error
     return view(run["id"])
 
 
-@app.post("/api/runs/{run_id}/suggestion")
+@app.post("/api/runs/{run_id}/suggestion", dependencies=NEEDS_DATABASE)
 def start_suggestion(run_id: RunId, click: Click, request: Request) -> dict:
     check_human(click.token)
     try:
@@ -239,7 +271,7 @@ def start_suggestion(run_id: RunId, click: Click, request: Request) -> dict:
     return view(run["id"])
 
 
-@app.get("/api/runs/{run_id}")
+@app.get("/api/runs/{run_id}", dependencies=NEEDS_DATABASE)
 def read_run(run_id: RunId) -> dict:
     return view(run_id)
 
@@ -252,6 +284,8 @@ def font(weight: Literal["400", "600"]) -> FileResponse:
 
 @app.get("/")
 def page() -> HTMLResponse:
+    if not os.getenv("TURNSTILE_SITE_KEY"):
+        load_dotenv()  # On a PC, the page may be asked for before anything else has read .env.
     if not os.getenv("TURNSTILE_SITE_KEY"):
         log.error("TURNSTILE_SITE_KEY is missing")
     nonce = secrets.token_urlsafe(16)

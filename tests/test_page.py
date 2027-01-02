@@ -204,7 +204,7 @@ def test_an_answer_does_not_replace_an_explanation_opened_while_waiting(ends, mo
 const shown = [], boxes = {}, form = {querySelector: () => ({focus() {}})};
 const document = {forms: [form]}, location = {hash: ""}, history = {replaceState() {}};
 const $ = id => boxes[id] ??= {value: "link", kids: [], replaceChildren(...kids) { this.kids = kids; }};
-const el = (tag, props) => ({tag, ...props}), show = run => shown.push(run.id);
+const el = (tag, props) => ({tag, ...props, remove() {}}), show = run => shown.push(run.id);
 let done, fail;
 const call = (path, body) => body ? new Promise((a, b) => { done = a; fail = b; })
   : Promise.resolve({id: "b", mode: "explain"});
@@ -224,3 +224,31 @@ const visit = () => {{ location.hash = "#" + "b".repeat(16); $("result").kids = 
         assert not ends.startswith("done") or status[0]["href"] == "#a"
     else:
         assert shown == (["a"] if ends.startswith("done") else [])
+
+
+def test_a_failed_submission_keeps_an_explanation_that_loaded_meanwhile():
+    script = """
+const boxes = {}, form = {querySelector: () => ({focus() {}})}, history = {replaceState() {}};
+const document = {forms: [form]}, location = {hash: "#" + "a".repeat(16)};
+const $ = id => boxes[id] ??= {value: "link", kids: [], replaceChildren(...kids) { this.kids = kids; }};
+const el = () => {
+  const node = {remove() { $("result").kids = $("result").kids.filter(kid => kid !== node); }};
+  return node;
+};
+const show = run => $("result").replaceChildren(run.id);
+let load, fail;
+const call = (path, body) => new Promise((a, b) => { if (body) fail = b; else load = a; });
+const later = () => new Promise(next => setTimeout(next));
+"""
+    script += part_of_page("async function busy(", "// Links are built only from")
+    script += part_of_page("let opens = 0;", "\nopen();")
+    script += """
+const seen = [], submit = () => form.onsubmit({preventDefault() {}});
+const first = open();
+submit();
+load({id: "a", mode: "explain"});
+first.then(() => { fail(Error("busy")); return later(); })
+  .then(() => { seen.push($("result").kids); submit(); seen.push($("result").kids.length); fail(Error("busy")); return later(); })
+  .then(() => process.stdout.write(JSON.stringify([...seen, $("result").kids])));
+"""
+    assert in_node(script) == [["a"], 1, []]  # The grey lines of a failed one go away again.

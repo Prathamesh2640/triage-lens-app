@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+import time
 from collections.abc import Callable
 
 import httpx
@@ -120,6 +121,10 @@ class CannotSuggest(Exception):
     """Its text is short and safe to show to the user."""
 
 
+class AlreadyExplaining(Exception):
+    """Its text is short and safe to show to the user."""
+
+
 def run_agent(
     run: dict,
     model: Model,
@@ -173,10 +178,12 @@ def explain(
     before: str | None = None,
     for_eval: bool = False,
     on_start: Callable[[], object] = lambda: None,
+    only_one: bool = False,
 ) -> dict:
     """Evals use before (YYYY-MM-DD) to hide newer issues, and can switch the guards off.
 
-    The website learns from on_start that a run exists, so that it counts only those.
+    The website learns from on_start that a run exists, so that it counts only those. It also
+    asks for only_one: no second run while another one is explaining the same issue.
     """
     run = db.create_run(
         mode="explain",
@@ -185,7 +192,12 @@ def explain(
         model=model.id,
         prompt_version=EXPLAIN_VERSION,
         guards_on=guards_on,
+        unless_running_since=time.time() - STUCK_SECONDS if only_one else None,
     )
+    if not run:
+        raise AlreadyExplaining(
+            "This issue is already being explained. Try again in half a minute to see the result."
+        )
     on_start()
     if for_eval:  # Marked before it starts, so the website never shows it, whatever happens.
         db.add_eval_result(UNSCORED, str(number), run["id"], {})
@@ -249,7 +261,7 @@ def suggest(
     """
     parent = finished_explanation(run_id)
     message = _suggest_message(parent)  # First: a failure here must not leave a run open.
-    db.give_up_stuck_suggestion(run_id, STUCK_SECONDS)
+    db.give_up_stuck(run_id, STUCK_SECONDS)
     try:
         run = db.create_run(
             mode="suggest",

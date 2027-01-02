@@ -216,3 +216,44 @@ def test_counting_calls_does_not_read_every_step(client, monkeypatch):
     hook = guards.guard_tools(run)
     assert hook("read_file", lambda path: "text", {"path": "a"}) == "text"
     assert hook("read_file", lambda path: "new", {"path": "a"}).startswith("text\n")
+
+
+class Busy(Exception):
+    status_code = 429
+
+
+def busy(details):
+    """Refuses the first call the way Agno passes on a 429 of Google."""
+
+    def script(turn):
+        if turn == 1:
+            raise Busy from ValueError(details)
+        return "hello"
+
+    return script
+
+
+@pytest.fixture
+def naps(monkeypatch):
+    found = []
+    monkeypatch.setattr(guards.time, "sleep", found.append)
+    return found
+
+
+@pytest.mark.parametrize(
+    "details, wait", [("{'retryDelay': '23s'}", 24), ("{}", guards.RETRY_SECONDS)]
+)
+def test_a_busy_ai_is_asked_once_more_after_the_wait_it_names(run, naps, details, wait):
+    start(run, busy(details))
+    assert naps == [wait] and not run["ended"]
+    assert [bool(step["is_error"]) for step in db.get_steps(run["id"])] == [True, False]
+
+
+@pytest.mark.parametrize(
+    "details", ["{'quotaId': 'RequestsPerDay-FreeTier', 'retryDelay': '5s'}", "'retryDelay': '59s'"]
+)
+def test_no_retry_that_cannot_help_or_would_be_too_late(run, naps, details):
+    run["started"] -= 5
+    start(run, busy(details))
+    assert naps == [] and run["stop_reason"] == "outage" and "too busy" in run["result"]["message"]
+    assert db.totals(run["id"])["llm_calls"] == 1

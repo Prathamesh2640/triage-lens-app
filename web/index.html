@@ -431,9 +431,10 @@ document.forms[0].onsubmit = event => {
   event.preventDefault();
   const before = opens;
   busy(document.forms[0].querySelector("button"), $("status"), "Reading the issue. This usually takes 10 to 30 seconds.", async () => {
-    $("result").replaceChildren(el("div", {className: "result card", ariaHidden: "true"}, el("div", {className: "wait"}, ...Array.from({length: 6}, () => el("div", {})))));
+    const lines = el("div", {className: "result card", ariaHidden: "true"}, el("div", {className: "wait"}, ...Array.from({length: 6}, () => el("div", {}))));
+    $("result").replaceChildren(lines);
     const run = await call("/api/runs", {link: $("link").value}).catch(error => {
-      if (opens === before) $("result").replaceChildren();
+      lines.remove();  // Only these: an explanation may have been opened in their place.
       throw error;
     });
     if (opens !== before) return el("a", {href: "#" + run.id}, "The explanation you asked for is ready. Open it.");
